@@ -1,0 +1,47 @@
+# Tools
+
+`opensubsonic-mcp` exposes 26 MCP tools: 13 read-only tools and 13 write tools.
+
+## Read Tools (13)
+
+| Tool | Description |
+| :--- | :--- |
+| `get_server_info` | Reports server type, version, OpenSubsonic status, and advertised extensions. |
+| `list_music_folders` | Lists valid `music_folder_id` values for scoped library queries. |
+| `list_genres` | Lists available library genres with track and album counts. |
+| `get_track` | Returns a single track with selectable fields. |
+| `list_tracks` | Queries tracks with compound filters, bounded sorting, selectable fields, and pagination. |
+| `get_album` | Returns an album header and its tracks with selectable `track_fields`. |
+| `list_albums` | Queries albums with compound filters, bounded sorting, selectable fields, and pagination. |
+| `get_artist` | Returns artist details and albums with selectable `album_fields`. |
+| `list_artists` | Queries ID3 artists with selectable fields and pagination. |
+| `get_playlist` | Returns playlist metadata (including `readonly`) and paginated tracks with 0-based indices. |
+| `list_playlists` | Returns paginated playlist summaries. |
+| `get_play_queue` | Returns the saved cross-device play queue and paginated tracks with 0-based indices. |
+| `get_scan_status` | Returns whether a library scan is active and the total indexed item count. |
+
+## Write Tools (13)
+
+All write tools are hidden and disabled when `--read-only` is passed.
+
+| Tool | Description |
+| :--- | :--- |
+| `create_playlist` | Creates a new playlist without modifying existing playlists. |
+| `add_playlist_tracks` | Appends tracks to an existing playlist in a single call. |
+| `update_playlist_metadata` | Updates optional playlist metadata fields (`comment: ""` clears comment). |
+| `remove_playlist_tracks` | Verifies `{index, track_id}` pairs against live `get_playlist` before removing them descending. |
+| `delete_playlist` | Deletes a playlist by `playlist_id`. |
+| `set_star` | Stars tracks, albums, and/or artists (up to 500 IDs). |
+| `remove_star` | Unstars tracks, albums, and/or artists (up to 500 IDs). |
+| `set_rating` | Sets a user rating (1–5) on a track, album, or artist. |
+| `remove_rating` | Clears the user rating on a track, album, or artist. |
+| `set_play_queue` | Replaces the saved cross-device play queue (requires `indexBasedQueue`). |
+| `delete_play_queue` | Clears the saved cross-device play queue (requires `indexBasedQueue`). |
+| `set_scrobble` | Submits a `now_playing` update or played scrobble for a track. |
+| `start_scan` | Triggers a server-side library rescan (requires server admin role). |
+
+See [CONFIG.md](CONFIG.md#locking-down-mcp-permissions) for examples of locking down MCP permissions.
+
+## API Baseline
+
+Based on the [OpenSubsonic API specification](https://opensubsonic.github.io/docs/api-reference/) (`v=1.16.1`, `f=json`, ID3 tag model) at [`opensubsonic/opensubsonic.github.io@c980eb64`](https://github.com/opensubsonic/opensubsonic.github.io/commit/c980eb6410982a6baecf1f2c22b2b4fc657e5e4f) (`2026-12-11`).

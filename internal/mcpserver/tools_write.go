@@ -1,0 +1,585 @@
+package mcpserver
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/tomgray/opensubsonic-mcp/internal/subsonic"
+)
+
+type createPlaylistInput struct {
+	Name     string   `json:"name" jsonschema:"Playlist name (non-empty, non-whitespace)"`
+	TrackIDs []string `json:"track_ids,omitempty" jsonschema:"Optional initial track IDs (max 500)"`
+}
+
+type addPlaylistTracksInput struct {
+	PlaylistID string   `json:"playlist_id" jsonschema:"Target playlist ID"`
+	TrackIDs   []string `json:"track_ids" jsonschema:"Track IDs to append (non-empty, max 500)"`
+}
+
+type updatePlaylistMetadataInput struct {
+	PlaylistID string  `json:"playlist_id" jsonschema:"Target playlist ID"`
+	Name       *string `json:"name,omitempty" jsonschema:"Optional new playlist name (non-empty, non-whitespace)"`
+	Comment    *string `json:"comment,omitempty" jsonschema:"Optional new comment (empty string clears)"`
+	Public     *bool   `json:"public,omitempty" jsonschema:"Optional playlist visibility"`
+}
+
+type trackIndexPair struct {
+	Index   int    `json:"index" jsonschema:"0-based track index in the playlist"`
+	TrackID string `json:"track_id" jsonschema:"Expected track ID at index"`
+}
+
+type removePlaylistTracksInput struct {
+	PlaylistID string           `json:"playlist_id" jsonschema:"Target playlist ID"`
+	Pairs      []trackIndexPair `json:"pairs" jsonschema:"Non-empty {index, track_id} pairs to verify and remove (max 500)"`
+}
+
+type deletePlaylistInput struct {
+	PlaylistID string `json:"playlist_id" jsonschema:"Target playlist ID"`
+}
+
+type starTargetsInput struct {
+	TrackIDs  []string `json:"track_ids,omitempty" jsonschema:"Track IDs"`
+	AlbumIDs  []string `json:"album_ids,omitempty" jsonschema:"Album IDs"`
+	ArtistIDs []string `json:"artist_ids,omitempty" jsonschema:"Artist IDs"`
+}
+
+type setRatingInput struct {
+	TargetType string `json:"target_type" jsonschema:"track, album, or artist"`
+	TargetID   string `json:"target_id" jsonschema:"Target entity ID"`
+	Rating     int    `json:"rating" jsonschema:"Rating from 1 to 5"`
+}
+
+type removeRatingInput struct {
+	TargetType string `json:"target_type" jsonschema:"track, album, or artist"`
+	TargetID   string `json:"target_id" jsonschema:"Target entity ID"`
+}
+
+type setPlayQueueInput struct {
+	TrackIDs       []string `json:"track_ids" jsonschema:"Ordered track IDs replacing the queue (non-empty, max 500)"`
+	CurrentIndex   *int     `json:"current_index,omitempty" jsonschema:"Optional 0-based active track index"`
+	CurrentTrackID *string  `json:"current_track_id,omitempty" jsonschema:"Optional active track ID (must exist in track_ids)"`
+	PositionMS     *int64   `json:"position_ms,omitempty" jsonschema:"Optional playback position in milliseconds (>= 0; requires current_index or current_track_id)"`
+}
+
+type setScrobbleInput struct {
+	TrackID  string  `json:"track_id" jsonschema:"Track ID"`
+	Mode     string  `json:"mode" jsonschema:"now_playing or played"`
+	PlayedAt *string `json:"played_at,omitempty" jsonschema:"Optional RFC 3339 timestamp for mode=played (forbidden on now_playing)"`
+}
+
+func (s *Server) registerWriteTools() {
+	mcp.AddTool[createPlaylistInput, any](s.mcp, &mcp.Tool{
+		Name:        "create_playlist",
+		Description: "Creates a new playlist without modifying existing playlists.",
+		Annotations: annotations(false, false, false, false),
+	}, s.handleCreatePlaylist)
+
+	mcp.AddTool[addPlaylistTracksInput, any](s.mcp, &mcp.Tool{
+		Name:        "add_playlist_tracks",
+		Description: "Appends tracks to an existing playlist in a single updatePlaylist call.",
+		Annotations: annotations(false, false, false, false),
+	}, s.handleAddPlaylistTracks)
+
+	mcp.AddTool[updatePlaylistMetadataInput, any](s.mcp, &mcp.Tool{
+		Name:        "update_playlist_metadata",
+		Description: "Updates optional playlist metadata fields (omitted fields stay unchanged; comment:\"\" clears comment).",
+		Annotations: annotations(false, false, true, false),
+	}, s.handleUpdatePlaylistMetadata)
+
+	mcp.AddTool[removePlaylistTracksInput, any](s.mcp, &mcp.Tool{
+		Name:        "remove_playlist_tracks",
+		Description: "Verifies {index, track_id} pairs against live getPlaylist and removes them descending in one call.",
+		Annotations: annotations(false, true, false, false),
+	}, s.handleRemovePlaylistTracks)
+
+	mcp.AddTool[deletePlaylistInput, any](s.mcp, &mcp.Tool{
+		Name:        "delete_playlist",
+		Description: "Deletes a playlist by playlist_id.",
+		Annotations: annotations(false, true, true, false),
+	}, s.handleDeletePlaylist)
+
+	mcp.AddTool[starTargetsInput, any](s.mcp, &mcp.Tool{
+		Name:        "set_star",
+		Description: "Stars tracks, albums, and/or artists (combined max 500 IDs).",
+		Annotations: annotations(false, false, true, false),
+	}, s.handleSetStar)
+
+	mcp.AddTool[starTargetsInput, any](s.mcp, &mcp.Tool{
+		Name:        "remove_star",
+		Description: "Unstars tracks, albums, and/or artists (combined max 500 IDs).",
+		Annotations: annotations(false, false, true, false),
+	}, s.handleRemoveStar)
+
+	mcp.AddTool[setRatingInput, any](s.mcp, &mcp.Tool{
+		Name:        "set_rating",
+		Description: "Sets a user rating (1..5) on a track, album, or artist.",
+		Annotations: annotations(false, false, true, false),
+	}, s.handleSetRating)
+
+	mcp.AddTool[removeRatingInput, any](s.mcp, &mcp.Tool{
+		Name:        "remove_rating",
+		Description: "Clears the user rating on a track, album, or artist.",
+		Annotations: annotations(false, false, true, false),
+	}, s.handleRemoveRating)
+
+	mcp.AddTool[setPlayQueueInput, any](s.mcp, &mcp.Tool{
+		Name:        "set_play_queue",
+		Description: "Replaces the saved cross-device play queue (gated on indexBasedQueue capability).",
+		Annotations: annotations(false, true, true, false),
+	}, s.handleSetPlayQueue)
+
+	mcp.AddTool[emptyInput, any](s.mcp, &mcp.Tool{
+		Name:        "delete_play_queue",
+		Description: "Clears the saved cross-device play queue (gated on indexBasedQueue capability).",
+		Annotations: annotations(false, true, true, false),
+	}, s.handleDeletePlayQueue)
+
+	mcp.AddTool[setScrobbleInput, any](s.mcp, &mcp.Tool{
+		Name:        "set_scrobble",
+		Description: "Submits a now_playing update or played scrobble for a track.",
+		Annotations: annotations(false, true, false, true),
+	}, s.handleSetScrobble)
+
+	mcp.AddTool[emptyInput, any](s.mcp, &mcp.Tool{
+		Name:        "start_scan",
+		Description: "Triggers a server-side library rescan (requires admin role on the OpenSubsonic server).",
+		Annotations: annotations(false, true, true, false),
+	}, s.handleStartScan)
+}
+
+func (s *Server) handleCreatePlaylist(ctx context.Context, _ *mcp.CallToolRequest, in createPlaylistInput) (*mcp.CallToolResult, any, error) {
+	start := time.Now()
+	if strings.TrimSpace(in.Name) == "" {
+		return errResult("name must not be empty or whitespace")
+	}
+	if err := validateBatchIDs("track_ids", in.TrackIDs, maxBatchSize); err != nil {
+		return errResult(err.Error())
+	}
+	m := callMetrics{route: "createPlaylist", upstreamCalls: 1}
+	pl, err := s.client.CreatePlaylist(ctx, in.Name, in.TrackIDs)
+	s.logCall("create_playlist", start, m, err)
+	if err != nil {
+		return errResult(err.Error())
+	}
+	if pl == nil || strings.TrimSpace(pl.ID) == "" {
+		return errResult("upstream createPlaylist response omitted playlist.id")
+	}
+	trackCount := pl.SongCount
+	if trackCount == 0 && len(pl.Entry) > 0 {
+		trackCount = len(pl.Entry)
+	}
+	return jsonResult(map[string]any{
+		"playlist_id": pl.ID,
+		"name":        pl.Name,
+		"track_count": trackCount,
+	})
+}
+
+func (s *Server) handleAddPlaylistTracks(ctx context.Context, _ *mcp.CallToolRequest, in addPlaylistTracksInput) (*mcp.CallToolResult, any, error) {
+	start := time.Now()
+	if strings.TrimSpace(in.PlaylistID) == "" {
+		return errResult("playlist_id must not be empty or whitespace")
+	}
+	if len(in.TrackIDs) == 0 {
+		return errResult("track_ids must not be empty")
+	}
+	if err := validateBatchIDs("track_ids", in.TrackIDs, maxBatchSize); err != nil {
+		return errResult(err.Error())
+	}
+
+	s.playlistMu.Lock()
+	defer s.playlistMu.Unlock()
+
+	m := callMetrics{route: "updatePlaylist", upstreamCalls: 1}
+	err := s.client.UpdatePlaylist(ctx, subsonic.UpdatePlaylistParams{
+		PlaylistID:   in.PlaylistID,
+		SongIDsToAdd: in.TrackIDs,
+	})
+	s.logCall("add_playlist_tracks", start, m, err)
+	if err != nil {
+		return errResult(err.Error())
+	}
+	return jsonResult(map[string]any{
+		"playlist_id": in.PlaylistID,
+		"added_count": len(in.TrackIDs),
+	})
+}
+
+func (s *Server) handleUpdatePlaylistMetadata(ctx context.Context, _ *mcp.CallToolRequest, in updatePlaylistMetadataInput) (*mcp.CallToolResult, any, error) {
+	start := time.Now()
+	if strings.TrimSpace(in.PlaylistID) == "" {
+		return errResult("playlist_id must not be empty or whitespace")
+	}
+	if in.Name == nil && in.Comment == nil && in.Public == nil {
+		return errResult("at least one of name, comment, or public must be provided")
+	}
+	if in.Name != nil && strings.TrimSpace(*in.Name) == "" {
+		return errResult("name must not be empty or whitespace")
+	}
+
+	s.playlistMu.Lock()
+	defer s.playlistMu.Unlock()
+
+	m := callMetrics{route: "updatePlaylist", upstreamCalls: 1}
+	err := s.client.UpdatePlaylist(ctx, subsonic.UpdatePlaylistParams{
+		PlaylistID: in.PlaylistID,
+		Name:       in.Name,
+		Comment:    in.Comment,
+		Public:     in.Public,
+	})
+	s.logCall("update_playlist_metadata", start, m, err)
+	if err != nil {
+		return errResult(err.Error())
+	}
+	return jsonResult(map[string]any{
+		"ok":          true,
+		"playlist_id": in.PlaylistID,
+	})
+}
+
+func (s *Server) handleRemovePlaylistTracks(ctx context.Context, _ *mcp.CallToolRequest, in removePlaylistTracksInput) (*mcp.CallToolResult, any, error) {
+	start := time.Now()
+	if strings.TrimSpace(in.PlaylistID) == "" {
+		return errResult("playlist_id must not be empty or whitespace")
+	}
+	if len(in.Pairs) == 0 {
+		return errResult("pairs must not be empty")
+	}
+	if len(in.Pairs) > maxBatchSize {
+		return errResult(fmt.Sprintf("pairs exceeds maximum batch size of %d (got %d); split into smaller calls", maxBatchSize, len(in.Pairs)))
+	}
+	seen := make(map[int]struct{}, len(in.Pairs))
+	for i, pair := range in.Pairs {
+		if pair.Index < 0 {
+			return errResult(fmt.Sprintf("pairs[%d].index must be >= 0 (got %d)", i, pair.Index))
+		}
+		if strings.TrimSpace(pair.TrackID) == "" {
+			return errResult(fmt.Sprintf("pairs[%d].track_id must not be empty or whitespace", i))
+		}
+		if _, dup := seen[pair.Index]; dup {
+			return errResult(fmt.Sprintf("duplicate index %d in pairs", pair.Index))
+		}
+		seen[pair.Index] = struct{}{}
+	}
+
+	s.playlistMu.Lock()
+	defer s.playlistMu.Unlock()
+
+	m := callMetrics{route: "getPlaylist+updatePlaylist", upstreamCalls: 1, pagesScanned: 1}
+	var callErr error
+	defer func() { s.logCall("remove_playlist_tracks", start, m, callErr) }()
+
+	var pl *subsonic.Playlist
+	pl, callErr = s.client.GetPlaylist(ctx, in.PlaylistID)
+	if callErr != nil {
+		return errResult(callErr.Error())
+	}
+	if pl == nil {
+		callErr = fmt.Errorf("playlist not found")
+		return errResult(callErr.Error())
+	}
+	m.itemsScanned = len(pl.Entry)
+	if pl.Readonly {
+		callErr = fmt.Errorf("permission denied: playlist %q is readonly", in.PlaylistID)
+		return errResult(callErr.Error())
+	}
+
+	indices := make([]int, 0, len(in.Pairs))
+	for _, pair := range in.Pairs {
+		if pair.Index >= len(pl.Entry) {
+			callErr = fmt.Errorf("index %d out of bounds for playlist length %d", pair.Index, len(pl.Entry))
+			return errResult(callErr.Error())
+		}
+		if actual := pl.Entry[pair.Index].ID; actual != pair.TrackID {
+			callErr = fmt.Errorf("track mismatch at index %d: expected %q, found %q", pair.Index, pair.TrackID, actual)
+			return errResult(callErr.Error())
+		}
+		indices = append(indices, pair.Index)
+	}
+	slices.SortFunc(indices, func(a, b int) int { return b - a })
+
+	m.upstreamCalls = 2
+	m.itemsMatched = len(indices)
+	callErr = s.client.UpdatePlaylist(ctx, subsonic.UpdatePlaylistParams{
+		PlaylistID:          in.PlaylistID,
+		SongIndicesToRemove: indices,
+	})
+	if callErr != nil {
+		return errResult(callErr.Error())
+	}
+	return jsonResult(map[string]any{
+		"playlist_id":   in.PlaylistID,
+		"removed_count": len(indices),
+	})
+}
+
+func (s *Server) handleDeletePlaylist(ctx context.Context, _ *mcp.CallToolRequest, in deletePlaylistInput) (*mcp.CallToolResult, any, error) {
+	start := time.Now()
+	if strings.TrimSpace(in.PlaylistID) == "" {
+		return errResult("playlist_id must not be empty or whitespace")
+	}
+
+	s.playlistMu.Lock()
+	defer s.playlistMu.Unlock()
+
+	m := callMetrics{route: "deletePlaylist", upstreamCalls: 1}
+	err := s.client.DeletePlaylist(ctx, in.PlaylistID)
+	s.logCall("delete_playlist", start, m, err)
+	if err != nil {
+		return errResult(err.Error())
+	}
+	return jsonResult(map[string]any{
+		"ok":          true,
+		"playlist_id": in.PlaylistID,
+	})
+}
+
+func (s *Server) handleSetStar(ctx context.Context, _ *mcp.CallToolRequest, in starTargetsInput) (*mcp.CallToolResult, any, error) {
+	return s.handleStarOp(ctx, "set_star", "star", in, s.client.Star)
+}
+
+func (s *Server) handleRemoveStar(ctx context.Context, _ *mcp.CallToolRequest, in starTargetsInput) (*mcp.CallToolResult, any, error) {
+	return s.handleStarOp(ctx, "remove_star", "unstar", in, s.client.Unstar)
+}
+
+func (s *Server) handleStarOp(ctx context.Context, tool, route string, in starTargetsInput, fn func(context.Context, subsonic.StarParams) error) (*mcp.CallToolResult, any, error) {
+	start := time.Now()
+	total := len(in.TrackIDs) + len(in.AlbumIDs) + len(in.ArtistIDs)
+	if total == 0 {
+		return errResult("at least one of track_ids, album_ids, or artist_ids must be non-empty")
+	}
+	if total > maxBatchSize {
+		return errResult(fmt.Sprintf("combined target IDs exceed maximum batch size of %d (got %d); split into smaller calls", maxBatchSize, total))
+	}
+	if err := validateIDSlice("track_ids", in.TrackIDs); err != nil {
+		return errResult(err.Error())
+	}
+	if err := validateIDSlice("album_ids", in.AlbumIDs); err != nil {
+		return errResult(err.Error())
+	}
+	if err := validateIDSlice("artist_ids", in.ArtistIDs); err != nil {
+		return errResult(err.Error())
+	}
+	m := callMetrics{route: route, upstreamCalls: 1}
+	err := fn(ctx, subsonic.StarParams{
+		IDs:       in.TrackIDs,
+		AlbumIDs:  in.AlbumIDs,
+		ArtistIDs: in.ArtistIDs,
+	})
+	s.logCall(tool, start, m, err)
+	if err != nil {
+		return errResult(err.Error())
+	}
+	return jsonResult(map[string]any{"ok": true})
+}
+
+func validateTarget(targetType, targetID string) error {
+	switch targetType {
+	case "track", "album", "artist":
+	default:
+		return fmt.Errorf("invalid target_type %q (must be track, album, or artist)", targetType)
+	}
+	if strings.TrimSpace(targetID) == "" {
+		return fmt.Errorf("target_id must not be empty or whitespace")
+	}
+	return nil
+}
+
+func (s *Server) handleSetRating(ctx context.Context, _ *mcp.CallToolRequest, in setRatingInput) (*mcp.CallToolResult, any, error) {
+	if in.Rating < 1 || in.Rating > 5 {
+		return errResult(fmt.Sprintf("rating must be between 1 and 5 (got %d); use remove_rating to clear", in.Rating))
+	}
+	return s.handleRating(ctx, "set_rating", in.TargetType, in.TargetID, in.Rating)
+}
+
+func (s *Server) handleRemoveRating(ctx context.Context, _ *mcp.CallToolRequest, in removeRatingInput) (*mcp.CallToolResult, any, error) {
+	return s.handleRating(ctx, "remove_rating", in.TargetType, in.TargetID, 0)
+}
+
+func (s *Server) handleRating(ctx context.Context, tool, targetType, targetID string, rating int) (*mcp.CallToolResult, any, error) {
+	start := time.Now()
+	if err := validateTarget(targetType, targetID); err != nil {
+		return errResult(err.Error())
+	}
+	err := s.client.SetRating(ctx, targetID, rating)
+	s.logCall(tool, start, callMetrics{route: "setRating", upstreamCalls: 1}, err)
+	if err != nil {
+		return errResult(err.Error())
+	}
+	return jsonResult(map[string]any{"ok": true})
+}
+
+func (s *Server) handleSetPlayQueue(ctx context.Context, _ *mcp.CallToolRequest, in setPlayQueueInput) (*mcp.CallToolResult, any, error) {
+	start := time.Now()
+	if len(in.TrackIDs) == 0 {
+		return errResult("track_ids must not be empty")
+	}
+	if err := validateBatchIDs("track_ids", in.TrackIDs, maxBatchSize); err != nil {
+		return errResult(err.Error())
+	}
+	if in.CurrentIndex != nil && in.CurrentTrackID != nil {
+		return errResult("specify at most one of current_index or current_track_id")
+	}
+	if in.PositionMS != nil {
+		if *in.PositionMS < 0 {
+			return errResult(fmt.Sprintf("position_ms must be >= 0 (got %d)", *in.PositionMS))
+		}
+		if in.CurrentIndex == nil && in.CurrentTrackID == nil {
+			return errResult("position_ms requires current_index or current_track_id")
+		}
+	}
+
+	var targetIdx *int
+	var targetID *string
+	if in.CurrentIndex != nil {
+		idx := *in.CurrentIndex
+		if idx < 0 || idx >= len(in.TrackIDs) {
+			return errResult(fmt.Sprintf("current_index %d out of bounds for track_ids length %d", idx, len(in.TrackIDs)))
+		}
+		id := in.TrackIDs[idx]
+		targetIdx = &idx
+		targetID = &id
+	} else if in.CurrentTrackID != nil {
+		idx := slices.Index(in.TrackIDs, *in.CurrentTrackID)
+		if idx < 0 {
+			return errResult(fmt.Sprintf("current_track_id %q not found in track_ids", *in.CurrentTrackID))
+		}
+		id := *in.CurrentTrackID
+		targetIdx = &idx
+		targetID = &id
+	}
+
+	caps, err := s.client.Capabilities(ctx)
+	if err != nil {
+		s.logCall("set_play_queue", start, callMetrics{route: "getOpenSubsonicExtensions", upstreamCalls: 1}, err)
+		return errResult(err.Error())
+	}
+
+	res := map[string]any{"queued_count": len(in.TrackIDs)}
+	route := "savePlayQueue"
+	if caps.IndexBasedQueue {
+		route = "savePlayQueueByIndex"
+		err = s.client.SavePlayQueueByIndex(ctx, subsonic.SavePlayQueueParams{
+			IDs:          in.TrackIDs,
+			CurrentIndex: targetIdx,
+			Position:     in.PositionMS,
+		})
+		if targetIdx != nil {
+			res["effective_current_index"] = *targetIdx
+			res["effective_current_track_id"] = *targetID
+		}
+	} else {
+		var effIdx *int
+		if targetID != nil {
+			first := slices.Index(in.TrackIDs, *targetID)
+			effIdx = &first
+			if in.CurrentIndex != nil && first != *in.CurrentIndex {
+				res["fallback_note"] = fmt.Sprintf("server lacks indexBasedQueue; duplicate track_id %q collapsed from index %d to first occurrence at index %d", *targetID, *in.CurrentIndex, first)
+			}
+		}
+		err = s.client.SavePlayQueue(ctx, subsonic.SavePlayQueueParams{
+			IDs:      in.TrackIDs,
+			Current:  targetID,
+			Position: in.PositionMS,
+		})
+		if effIdx != nil {
+			res["effective_current_index"] = *effIdx
+			res["effective_current_track_id"] = *targetID
+		}
+	}
+
+	s.logCall("set_play_queue", start, callMetrics{route: route, upstreamCalls: 1}, err)
+	if err != nil {
+		return errResult(err.Error())
+	}
+	return jsonResult(res)
+}
+
+func (s *Server) handleDeletePlayQueue(ctx context.Context, _ *mcp.CallToolRequest, _ emptyInput) (*mcp.CallToolResult, any, error) {
+	start := time.Now()
+	caps, err := s.client.Capabilities(ctx)
+	if err != nil {
+		s.logCall("delete_play_queue", start, callMetrics{route: "getOpenSubsonicExtensions", upstreamCalls: 1}, err)
+		return errResult(err.Error())
+	}
+	route := "savePlayQueue"
+	if caps.IndexBasedQueue {
+		route = "savePlayQueueByIndex"
+		err = s.client.SavePlayQueueByIndex(ctx, subsonic.SavePlayQueueParams{})
+	} else {
+		err = s.client.SavePlayQueue(ctx, subsonic.SavePlayQueueParams{})
+	}
+	s.logCall("delete_play_queue", start, callMetrics{route: route, upstreamCalls: 1}, err)
+	if err != nil {
+		return errResult(err.Error())
+	}
+	return jsonResult(map[string]any{"ok": true})
+}
+
+func (s *Server) handleSetScrobble(ctx context.Context, _ *mcp.CallToolRequest, in setScrobbleInput) (*mcp.CallToolResult, any, error) {
+	start := time.Now()
+	if strings.TrimSpace(in.TrackID) == "" {
+		return errResult("track_id must not be empty or whitespace")
+	}
+	var submission bool
+	switch in.Mode {
+	case "now_playing":
+		if in.PlayedAt != nil {
+			return errResult("played_at is not allowed when mode=\"now_playing\"")
+		}
+		submission = false
+	case "played":
+		submission = true
+	default:
+		return errResult(fmt.Sprintf("invalid mode %q (must be now_playing or played)", in.Mode))
+	}
+
+	var timeMS *int64
+	if in.PlayedAt != nil {
+		ts, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(*in.PlayedAt))
+		if err != nil {
+			return errResult(fmt.Sprintf("invalid played_at RFC 3339 timestamp: %v", err))
+		}
+		if ts.Before(time.Unix(0, 0)) {
+			return errResult("played_at must not be before 1970-01-01T00:00:00Z")
+		}
+		ms := ts.UnixMilli()
+		timeMS = &ms
+	}
+
+	m := callMetrics{route: "scrobble", upstreamCalls: 1}
+	err := s.client.Scrobble(ctx, subsonic.ScrobbleParams{
+		ID:         in.TrackID,
+		Submission: submission,
+		Time:       timeMS,
+	})
+	s.logCall("set_scrobble", start, m, err)
+	if err != nil {
+		return errResult(err.Error())
+	}
+	return jsonResult(map[string]any{"ok": true})
+}
+
+func (s *Server) handleStartScan(ctx context.Context, _ *mcp.CallToolRequest, _ emptyInput) (*mcp.CallToolResult, any, error) {
+	start := time.Now()
+	m := callMetrics{route: "startScan", upstreamCalls: 1}
+	st, err := s.client.StartScan(ctx)
+	s.logCall("start_scan", start, m, err)
+	if err != nil {
+		return errResult(err.Error())
+	}
+	out := map[string]any{"ok": true, "scanning": false}
+	if st != nil {
+		out["scanning"] = st.Scanning
+		if st.Count != nil {
+			out["count"] = *st.Count
+		}
+	}
+	return jsonResult(out)
+}

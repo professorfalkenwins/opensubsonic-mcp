@@ -1,0 +1,158 @@
+version: 2
+
+project_name: opensubsonic-mcp
+
+before:
+  hooks:
+    - go mod download
+
+builds:
+  - id: linux
+    main: ./cmd/opensubsonic-mcp
+    binary: opensubsonic-mcp
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{.Version}} -X main.commit={{.ShortCommit}}
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+
+  - id: darwin
+    main: ./cmd/opensubsonic-mcp
+    binary: opensubsonic-mcp
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{.Version}} -X main.commit={{.ShortCommit}}
+    goos:
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+
+  - id: windows
+    main: ./cmd/opensubsonic-mcp
+    binary: opensubsonic-mcp
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{.Version}} -X main.commit={{.ShortCommit}}
+    goos:
+      - windows
+    goarch:
+      - amd64
+      - arm64
+
+universal_binaries:
+  - id: darwin-universal
+    ids:
+      - darwin
+    replace: true
+    name_template: opensubsonic-mcp
+
+archives:
+  - id: linux
+    ids:
+      - linux
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+      - CONFIG.md
+
+  - id: darwin
+    ids:
+      - darwin-universal
+    formats:
+      - zip
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+      - CONFIG.md
+
+  - id: windows
+    ids:
+      - windows
+    formats:
+      - zip
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+      - CONFIG.md
+
+nfpms:
+  - id: packages
+    ids:
+      - linux
+    package_name: opensubsonic-mcp
+    file_name_template: "{{ .ConventionalFileName }}"
+    vendor: opensubsonic-mcp
+    homepage: https://github.com/tomgray/opensubsonic-mcp
+    maintainer: "opensubsonic-mcp maintainers <opensubsonic-mcp@gray.io>"
+    description: Model Context Protocol (MCP) server for OpenSubsonic music servers
+    license: Apache-2.0
+    formats:
+      - deb
+      - rpm
+    bindir: /usr/bin
+    contents:
+      - src: LICENSE
+        dst: /usr/share/doc/opensubsonic-mcp/LICENSE
+      - src: README.md
+        dst: /usr/share/doc/opensubsonic-mcp/README.md
+      - src: CONFIG.md
+        dst: /usr/share/doc/opensubsonic-mcp/CONFIG.md
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+
+release:
+  github:
+    owner: tomgray
+    name: opensubsonic-mcp
+  prerelease: auto
+
+homebrew_casks:
+  - name: opensubsonic-mcp
+    ids:
+      - darwin
+    repository:
+      owner: tomgray
+      name: opensubsonic-mcp
+    directory: Casks
+    url:
+      template: "https://github.com/tomgray/opensubsonic-mcp/releases/download/{{ urlPathEscape .Tag }}/{{ .ArtifactName }}"
+    homepage: https://github.com/tomgray/opensubsonic-mcp
+    description: Model Context Protocol (MCP) server for OpenSubsonic music servers
+    license: Apache-2.0
+    binaries:
+      - opensubsonic-mcp
+    skip_upload: true
+    hooks:
+      post:
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/{{ .ProjectName }}"]
+          end

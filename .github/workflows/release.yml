@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - uses: cachix/install-nix-action@v32
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify tag matches flake.nix version
+        run: |
+          tag_version="${GITHUB_REF_NAME#v}"
+          flake_version="$(nix eval --raw .#packages.x86_64-linux.default.version)"
+          if [[ "$tag_version" != "$flake_version" ]]; then
+            echo "Error: git tag version ($tag_version) does not match flake.nix version ($flake_version)" >&2
+            exit 1
+          fi
+
+      - name: Run flake checks (gofmt, nixfmt, goreleaser check, go vet, go test -race)
+        run: nix flake check
+
+      - name: Build and publish release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: nix develop -c goreleaser release --clean
+
+      - name: Open Homebrew cask PR
+        if: ${{ !contains(github.ref_name, '-') }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          cask_tmp="$(mktemp)"
+          trap 'rm -f "$cask_tmp"' EXIT
+          cp dist/homebrew/Casks/opensubsonic-mcp.rb "$cask_tmp"
+
+          branch="chore/homebrew-cask-${TAG}"
+          title="chore: update Homebrew cask for opensubsonic-mcp ${TAG}"
+          body="Automated Homebrew Cask update for release \`${TAG}\`."
+
+          git fetch origin main
+          git checkout -B "$branch" origin/main
+
+          mkdir -p Casks
+          cp "$cask_tmp" Casks/opensubsonic-mcp.rb
+
+          if [[ -z "$(git status --porcelain Casks/opensubsonic-mcp.rb)" ]]; then
+            echo "Casks/opensubsonic-mcp.rb is already up to date; skipping PR."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/opensubsonic-mcp.rb
+          git commit -m "$title"
+          git push --force origin "HEAD:refs/heads/${branch}"
+
+          existing="$(gh pr list \
+            --repo "${GITHUB_REPOSITORY}" \
+            --head "$branch" \
+            --state open \
+            --json number \
+            --jq '.[0].number // empty')"
+          if [[ -n "$existing" ]]; then
+            echo "Open PR #${existing} already exists for branch ${branch}; updated branch in place."
+          else
+            gh pr create \
+              --repo "${GITHUB_REPOSITORY}" \
+              --base main \
+              --head "$branch" \
+              --title "$title" \
+              --body "$body"
+          fi

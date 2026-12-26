@@ -1,0 +1,27 @@
+/result
+result-*
+/opensubsonic-mcp
+/dist
+*.out
+coverage.html
+
+# IDE files
+.idea/
+*.iml
+*.iws
+*.ipr
+out/
+.vscode/settings.json
+
+# Vi temporary files
+*.swp
+*.swo
+*~
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Local environment & secrets
+.env
+.env.local
