@@ -122,3 +122,5 @@ Reload your MCP servers or start a new session if your client requires it, then 
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
+
+[![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/tomgray/opensubsonic-mcp)
