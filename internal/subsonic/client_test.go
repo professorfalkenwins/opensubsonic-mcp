@@ -171,7 +171,12 @@ func TestCapabilityProbe(t *testing.T) {
 				{"name":"formPost","versions":[1]},
 				{"name":"FORMPOST","versions":[1]},
 				{"name":"indexBasedQueue","versions":[1]},
-				{"name":"apiKeyAuthentication","versions":[0,2]}
+				{"name":"apiKeyAuthentication","versions":[0,2]},
+				{"name":"topSongsByArtistId","versions":[1]},
+				{"name":"TOPSONGSBYARTISTID","versions":[1]},
+				{"name":"sonicSimilarity","versions":[2]},
+				{"name":"sonicSimilarity","versions":[1]},
+				{"name":"SONICSIMILARITY","versions":[1]}
 			]`))
 		}))
 		defer srv.Close()
@@ -181,8 +186,29 @@ func TestCapabilityProbe(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Capabilities() error: %v", err)
 		}
-		if !caps.FormPost || !caps.IndexBasedQueue || caps.APIKeyAuthentication {
-			t.Fatalf("caps = %+v, want FormPost=true IndexBasedQueue=true APIKeyAuthentication=false", caps)
+		if !caps.FormPost || !caps.IndexBasedQueue || caps.APIKeyAuthentication || !caps.TopSongsByArtistID || !caps.SonicSimilarity {
+			t.Fatalf("caps = %+v, want FormPost=true IndexBasedQueue=true APIKeyAuthentication=false TopSongsByArtistID=true SonicSimilarity=true", caps)
+		}
+	})
+
+	t.Run("case sensitivity and non-v1 versions rejected for discovery extensions", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, extJSON(`[
+				{"name":"TOPSONGSBYARTISTID","versions":[1]},
+				{"name":"topSongsByArtistId","versions":[2]},
+				{"name":"SONICSIMILARITY","versions":[1]},
+				{"name":"sonicSimilarity","versions":[0,2]}
+			]`))
+		}))
+		defer srv.Close()
+
+		c := newTestClient(t, Options{BaseURL: srv.URL, Username: "u", Password: "p"})
+		caps, err := c.Capabilities(context.Background())
+		if err != nil {
+			t.Fatalf("Capabilities() error: %v", err)
+		}
+		if caps.TopSongsByArtistID || caps.SonicSimilarity {
+			t.Fatalf("caps = %+v, want TopSongsByArtistID=false SonicSimilarity=false", caps)
 		}
 	})
 
@@ -893,4 +919,345 @@ func TestAll27EndpointsEncoding(t *testing.T) {
 	if q := seen["savePlayQueue"]; q.Has("id") {
 		t.Fatalf("empty SavePlayQueue must omit id, got %v", q)
 	}
+}
+
+func TestDiscoveryAndSonicEndpoints(t *testing.T) {
+	zero := 0
+	includeNotPresent := true
+
+	t.Run("encoding, decoding, and omitted payload handling", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			endpoint    string
+			payload     string
+			call        func(ctx context.Context, c *Client) error
+			checkParams func(t *testing.T, q url.Values)
+		}{
+			{
+				name:     "getSimilarSongs",
+				endpoint: "getSimilarSongs",
+				payload:  `"similarSongs":{"song":[{"id":"t1","title":"One"}]}`,
+				call: func(ctx context.Context, c *Client) error {
+					got, err := c.GetSimilarSongs(ctx, SimilarSongsParams{ID: "seed-1", Count: 15})
+					if err != nil {
+						return err
+					}
+					if len(got) != 1 || got[0].ID != "t1" {
+						t.Fatalf("got %+v, want [{ID:t1}]", got)
+					}
+					return nil
+				},
+				checkParams: func(t *testing.T, q url.Values) {
+					if q.Get("id") != "seed-1" || q.Get("count") != "15" {
+						t.Fatalf("params = %v", q)
+					}
+				},
+			},
+			{
+				name:     "getSimilarSongs omitted payload",
+				endpoint: "getSimilarSongs",
+				payload:  "",
+				call: func(ctx context.Context, c *Client) error {
+					got, err := c.GetSimilarSongs(ctx, SimilarSongsParams{ID: "seed-1"})
+					if err != nil {
+						return err
+					}
+					if got != nil {
+						t.Fatalf("got %+v, want nil", got)
+					}
+					return nil
+				},
+				checkParams: func(t *testing.T, q url.Values) {
+					if q.Get("id") != "seed-1" || q.Has("count") {
+						t.Fatalf("params = %v", q)
+					}
+				},
+			},
+			{
+				name:     "getSimilarSongs2",
+				endpoint: "getSimilarSongs2",
+				payload:  `"similarSongs2":{"song":[{"id":"t2","title":"Two"}]}`,
+				call: func(ctx context.Context, c *Client) error {
+					got, err := c.GetSimilarSongs2(ctx, SimilarSongsParams{ID: "ar-1", Count: 25})
+					if err != nil {
+						return err
+					}
+					if len(got) != 1 || got[0].ID != "t2" {
+						t.Fatalf("got %+v, want [{ID:t2}]", got)
+					}
+					return nil
+				},
+				checkParams: func(t *testing.T, q url.Values) {
+					if q.Get("id") != "ar-1" || q.Get("count") != "25" {
+						t.Fatalf("params = %v", q)
+					}
+				},
+			},
+			{
+				name:     "getSimilarSongs2 omitted payload",
+				endpoint: "getSimilarSongs2",
+				payload:  "",
+				call: func(ctx context.Context, c *Client) error {
+					got, err := c.GetSimilarSongs2(ctx, SimilarSongsParams{ID: "ar-1"})
+					if err != nil {
+						return err
+					}
+					if got != nil {
+						t.Fatalf("got %+v, want nil", got)
+					}
+					return nil
+				},
+			},
+			{
+				name:     "getArtistInfo2 with count=0 and includeNotPresent=true",
+				endpoint: "getArtistInfo2",
+				payload:  `"artistInfo2":{"biography":"bio","musicBrainzId":"mbid-1","lastFmUrl":"https://last.fm/artist","smallImageUrl":"s","mediumImageUrl":"m","largeImageUrl":"l","similarArtist":[{"id":"ar-2","name":"Beta"}]}`,
+				call: func(ctx context.Context, c *Client) error {
+					got, err := c.GetArtistInfo2(ctx, ArtistInfo2Params{ID: "ar-1", Count: &zero, IncludeNotPresent: &includeNotPresent})
+					if err != nil {
+						return err
+					}
+					if got == nil || got.Biography != "bio" || got.MusicBrainzID != "mbid-1" || got.LastFMURL != "https://last.fm/artist" || len(got.SimilarArtist) != 1 || got.SimilarArtist[0].ID != "ar-2" {
+						t.Fatalf("got %+v", got)
+					}
+					return nil
+				},
+				checkParams: func(t *testing.T, q url.Values) {
+					if q.Get("id") != "ar-1" || !q.Has("count") || q.Get("count") != "0" || q.Get("includeNotPresent") != "true" {
+						t.Fatalf("params = %v, want id=ar-1 count=0 includeNotPresent=true", q)
+					}
+				},
+			},
+			{
+				name:     "getArtistInfo2 omitted payload",
+				endpoint: "getArtistInfo2",
+				payload:  "",
+				call: func(ctx context.Context, c *Client) error {
+					got, err := c.GetArtistInfo2(ctx, ArtistInfo2Params{ID: "ar-1"})
+					if err != nil {
+						return err
+					}
+					if got != nil {
+						t.Fatalf("got %+v, want nil", got)
+					}
+					return nil
+				},
+				checkParams: func(t *testing.T, q url.Values) {
+					if q.Has("count") || q.Has("includeNotPresent") {
+						t.Fatalf("optional params should be omitted: %v", q)
+					}
+				},
+			},
+			{
+				name:     "getTopSongs by artist name",
+				endpoint: "getTopSongs",
+				payload:  `"topSongs":{"song":[{"id":"t3","title":"Three"}]}`,
+				call: func(ctx context.Context, c *Client) error {
+					got, err := c.GetTopSongs(ctx, TopSongsParams{Artist: "Alpha Band", Count: 12})
+					if err != nil {
+						return err
+					}
+					if len(got) != 1 || got[0].ID != "t3" {
+						t.Fatalf("got %+v", got)
+					}
+					return nil
+				},
+				checkParams: func(t *testing.T, q url.Values) {
+					if q.Get("artist") != "Alpha Band" || q.Has("id") || q.Get("count") != "12" {
+						t.Fatalf("params = %v", q)
+					}
+				},
+			},
+			{
+				name:     "getTopSongs by artist id",
+				endpoint: "getTopSongs",
+				payload:  `"topSongs":{"song":[{"id":"t4","title":"Four"}]}`,
+				call: func(ctx context.Context, c *Client) error {
+					got, err := c.GetTopSongs(ctx, TopSongsParams{ID: "ar-1", Count: 5})
+					if err != nil {
+						return err
+					}
+					if len(got) != 1 || got[0].ID != "t4" {
+						t.Fatalf("got %+v", got)
+					}
+					return nil
+				},
+				checkParams: func(t *testing.T, q url.Values) {
+					if q.Get("id") != "ar-1" || q.Has("artist") || q.Get("count") != "5" {
+						t.Fatalf("params = %v", q)
+					}
+				},
+			},
+			{
+				name:     "getTopSongs omitted payload",
+				endpoint: "getTopSongs",
+				payload:  "",
+				call: func(ctx context.Context, c *Client) error {
+					got, err := c.GetTopSongs(ctx, TopSongsParams{Artist: "Nobody"})
+					if err != nil {
+						return err
+					}
+					if got != nil {
+						t.Fatalf("got %+v, want nil", got)
+					}
+					return nil
+				},
+			},
+			{
+				name:     "getSonicSimilarTracks top-level sonicMatch array",
+				endpoint: "getSonicSimilarTracks",
+				payload:  `"sonicMatch":[{"entry":{"id":"t1","title":"One"},"similarity":0.95},{"entry":{"id":"t2","title":"Two"},"similarity":0.0},{"entry":{"id":"t3","title":"Three"},"similarity":-1}]`,
+				call: func(ctx context.Context, c *Client) error {
+					got, err := c.GetSonicSimilarTracks(ctx, SonicSimilarTracksParams{ID: "t0", Count: 10})
+					if err != nil {
+						return err
+					}
+					if len(got) != 3 || got[0].Entry.ID != "t1" || got[0].Similarity != 0.95 || got[1].Similarity != 0.0 || got[2].Similarity != -1 {
+						t.Fatalf("got %+v", got)
+					}
+					return nil
+				},
+				checkParams: func(t *testing.T, q url.Values) {
+					if q.Get("id") != "t0" || q.Get("count") != "10" {
+						t.Fatalf("params = %v", q)
+					}
+				},
+			},
+			{
+				name:     "getSonicSimilarTracks omitted payload",
+				endpoint: "getSonicSimilarTracks",
+				payload:  "",
+				call: func(ctx context.Context, c *Client) error {
+					got, err := c.GetSonicSimilarTracks(ctx, SonicSimilarTracksParams{ID: "t0"})
+					if err != nil {
+						return err
+					}
+					if got != nil {
+						t.Fatalf("got %+v, want nil", got)
+					}
+					return nil
+				},
+			},
+			{
+				name:     "findSonicPath top-level sonicMatch array",
+				endpoint: "findSonicPath",
+				payload:  `"sonicMatch":[{"entry":{"id":"t1"},"similarity":1.0},{"entry":{"id":"t2"},"similarity":0.45}]`,
+				call: func(ctx context.Context, c *Client) error {
+					got, err := c.FindSonicPath(ctx, SonicPathParams{StartSongID: "t1", EndSongID: "t2", Count: 25})
+					if err != nil {
+						return err
+					}
+					if len(got) != 2 || got[0].Entry.ID != "t1" || got[0].Similarity != 1.0 || got[1].Entry.ID != "t2" || got[1].Similarity != 0.45 {
+						t.Fatalf("got %+v", got)
+					}
+					return nil
+				},
+				checkParams: func(t *testing.T, q url.Values) {
+					if q.Get("startSongId") != "t1" || q.Get("endSongId") != "t2" || q.Get("count") != "25" {
+						t.Fatalf("params = %v", q)
+					}
+				},
+			},
+			{
+				name:     "findSonicPath omitted payload",
+				endpoint: "findSonicPath",
+				payload:  "",
+				call: func(ctx context.Context, c *Client) error {
+					got, err := c.FindSonicPath(ctx, SonicPathParams{StartSongID: "t1", EndSongID: "t2"})
+					if err != nil {
+						return err
+					}
+					if got != nil {
+						t.Fatalf("got %+v, want nil", got)
+					}
+					return nil
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var gotQ url.Values
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					ep := strings.TrimPrefix(r.URL.Path, "/rest/")
+					if ep == "getOpenSubsonicExtensions" {
+						_, _ = io.WriteString(w, extJSON(`[]`))
+						return
+					}
+					if ep != tc.endpoint {
+						t.Errorf("unexpected endpoint %q, want %q", ep, tc.endpoint)
+					}
+					gotQ = r.URL.Query()
+					_, _ = io.WriteString(w, okJSON(tc.payload))
+				}))
+				defer srv.Close()
+
+				c := newTestClient(t, Options{BaseURL: srv.URL, Username: "u", Password: "p"})
+				if err := tc.call(context.Background(), c); err != nil {
+					t.Fatalf("%s unexpected error: %v", tc.name, err)
+				}
+				if tc.checkParams != nil {
+					tc.checkParams(t, gotQ)
+				}
+			})
+		}
+	})
+
+	t.Run("all 6 discovery endpoints are retrySafe on 503", func(t *testing.T) {
+		cases := []struct {
+			name string
+			call func(ctx context.Context, c *Client) error
+		}{
+			{"GetSimilarSongs", func(ctx context.Context, c *Client) error {
+				_, err := c.GetSimilarSongs(ctx, SimilarSongsParams{ID: "t1"})
+				return err
+			}},
+			{"GetSimilarSongs2", func(ctx context.Context, c *Client) error {
+				_, err := c.GetSimilarSongs2(ctx, SimilarSongsParams{ID: "ar1"})
+				return err
+			}},
+			{"GetArtistInfo2", func(ctx context.Context, c *Client) error {
+				_, err := c.GetArtistInfo2(ctx, ArtistInfo2Params{ID: "ar1"})
+				return err
+			}},
+			{"GetTopSongs", func(ctx context.Context, c *Client) error {
+				_, err := c.GetTopSongs(ctx, TopSongsParams{Artist: "Alpha"})
+				return err
+			}},
+			{"GetSonicSimilarTracks", func(ctx context.Context, c *Client) error {
+				_, err := c.GetSonicSimilarTracks(ctx, SonicSimilarTracksParams{ID: "t1"})
+				return err
+			}},
+			{"FindSonicPath", func(ctx context.Context, c *Client) error {
+				_, err := c.FindSonicPath(ctx, SonicPathParams{StartSongID: "t1", EndSongID: "t2"})
+				return err
+			}},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var calls atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if strings.HasSuffix(r.URL.Path, "/getOpenSubsonicExtensions") {
+						_, _ = io.WriteString(w, extJSON(`[]`))
+						return
+					}
+					if calls.Add(1) == 1 {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					_, _ = io.WriteString(w, okJSON(""))
+				}))
+				defer srv.Close()
+
+				c := newTestClient(t, Options{BaseURL: srv.URL, Username: "u", Password: "p"})
+				if err := tc.call(context.Background(), c); err != nil {
+					t.Fatalf("%s failed after retry: %v", tc.name, err)
+				}
+				if calls.Load() != 2 {
+					t.Fatalf("%s calls = %d, want 2", tc.name, calls.Load())
+				}
+			})
+		}
+	})
 }

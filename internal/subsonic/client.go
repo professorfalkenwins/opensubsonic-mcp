@@ -46,6 +46,8 @@ var (
 	ErrURLTooLong = errors.New("GET request URL exceeded 2048-byte limit; split the batch into smaller calls or enable formPost on the server")
 	// ErrAPIKeyUnsupported indicates apiKey auth is configured but apiKeyAuthentication v1 is not advertised.
 	ErrAPIKeyUnsupported = errors.New("server does not advertise apiKeyAuthentication version 1; switch to username/password auth or upgrade the server")
+	// ErrSonicSimilarityUnsupported indicates sonicSimilarity v1 is not advertised by the server.
+	ErrSonicSimilarityUnsupported = errors.New("server does not advertise sonicSimilarity version 1; use get_similar_tracks for metadata-based similarity")
 	// ErrIndeterminateWrite indicates a mutating request failed ambiguously and may have applied upstream.
 	ErrIndeterminateWrite = errors.New("indeterminate write outcome; inspect live state (list_playlists, get_playlist, get_play_queue, get_track, get_album, get_artist, or get_scan_status) before retrying")
 	// ErrProxyAuth indicates an HTTP 401/403 response from a reverse proxy or server.
@@ -222,6 +224,10 @@ func parseCapabilities(exts []Extension) Capabilities {
 			caps.IndexBasedQueue = true
 		case "apiKeyAuthentication":
 			caps.APIKeyAuthentication = true
+		case "topSongsByArtistId":
+			caps.TopSongsByArtistID = true
+		case "sonicSimilarity":
+			caps.SonicSimilarity = true
 		}
 	}
 	return caps
