@@ -923,7 +923,6 @@ func TestAll27EndpointsEncoding(t *testing.T) {
 
 func TestDiscoveryAndSonicEndpoints(t *testing.T) {
 	zero := 0
-	includeNotPresent := true
 
 	t.Run("encoding, decoding, and omitted payload handling", func(t *testing.T) {
 		cases := []struct {
@@ -938,7 +937,7 @@ func TestDiscoveryAndSonicEndpoints(t *testing.T) {
 				endpoint: "getSimilarSongs",
 				payload:  `"similarSongs":{"song":[{"id":"t1","title":"One"}]}`,
 				call: func(ctx context.Context, c *Client) error {
-					got, err := c.GetSimilarSongs(ctx, SimilarSongsParams{ID: "seed-1", Count: 15})
+					got, err := c.GetSimilarSongs(ctx, "seed-1", 15)
 					if err != nil {
 						return err
 					}
@@ -958,7 +957,7 @@ func TestDiscoveryAndSonicEndpoints(t *testing.T) {
 				endpoint: "getSimilarSongs",
 				payload:  "",
 				call: func(ctx context.Context, c *Client) error {
-					got, err := c.GetSimilarSongs(ctx, SimilarSongsParams{ID: "seed-1"})
+					got, err := c.GetSimilarSongs(ctx, "seed-1", 0)
 					if err != nil {
 						return err
 					}
@@ -978,7 +977,7 @@ func TestDiscoveryAndSonicEndpoints(t *testing.T) {
 				endpoint: "getSimilarSongs2",
 				payload:  `"similarSongs2":{"song":[{"id":"t2","title":"Two"}]}`,
 				call: func(ctx context.Context, c *Client) error {
-					got, err := c.GetSimilarSongs2(ctx, SimilarSongsParams{ID: "ar-1", Count: 25})
+					got, err := c.GetSimilarSongs2(ctx, "ar-1", 25)
 					if err != nil {
 						return err
 					}
@@ -998,7 +997,7 @@ func TestDiscoveryAndSonicEndpoints(t *testing.T) {
 				endpoint: "getSimilarSongs2",
 				payload:  "",
 				call: func(ctx context.Context, c *Client) error {
-					got, err := c.GetSimilarSongs2(ctx, SimilarSongsParams{ID: "ar-1"})
+					got, err := c.GetSimilarSongs2(ctx, "ar-1", 0)
 					if err != nil {
 						return err
 					}
@@ -1013,7 +1012,7 @@ func TestDiscoveryAndSonicEndpoints(t *testing.T) {
 				endpoint: "getArtistInfo2",
 				payload:  `"artistInfo2":{"biography":"bio","musicBrainzId":"mbid-1","lastFmUrl":"https://last.fm/artist","smallImageUrl":"s","mediumImageUrl":"m","largeImageUrl":"l","similarArtist":[{"id":"ar-2","name":"Beta"}]}`,
 				call: func(ctx context.Context, c *Client) error {
-					got, err := c.GetArtistInfo2(ctx, ArtistInfo2Params{ID: "ar-1", Count: &zero, IncludeNotPresent: &includeNotPresent})
+					got, err := c.GetArtistInfo2(ctx, ArtistInfo2Params{ID: "ar-1", Count: &zero, IncludeNotPresent: true})
 					if err != nil {
 						return err
 					}
@@ -1108,7 +1107,7 @@ func TestDiscoveryAndSonicEndpoints(t *testing.T) {
 				endpoint: "getSonicSimilarTracks",
 				payload:  `"sonicMatch":[{"entry":{"id":"t1","title":"One"},"similarity":0.95},{"entry":{"id":"t2","title":"Two"},"similarity":0.0},{"entry":{"id":"t3","title":"Three"},"similarity":-1}]`,
 				call: func(ctx context.Context, c *Client) error {
-					got, err := c.GetSonicSimilarTracks(ctx, SonicSimilarTracksParams{ID: "t0", Count: 10})
+					got, err := c.GetSonicSimilarTracks(ctx, "t0", 10)
 					if err != nil {
 						return err
 					}
@@ -1128,7 +1127,7 @@ func TestDiscoveryAndSonicEndpoints(t *testing.T) {
 				endpoint: "getSonicSimilarTracks",
 				payload:  "",
 				call: func(ctx context.Context, c *Client) error {
-					got, err := c.GetSonicSimilarTracks(ctx, SonicSimilarTracksParams{ID: "t0"})
+					got, err := c.GetSonicSimilarTracks(ctx, "t0", 0)
 					if err != nil {
 						return err
 					}
@@ -1209,11 +1208,11 @@ func TestDiscoveryAndSonicEndpoints(t *testing.T) {
 			call func(ctx context.Context, c *Client) error
 		}{
 			{"GetSimilarSongs", func(ctx context.Context, c *Client) error {
-				_, err := c.GetSimilarSongs(ctx, SimilarSongsParams{ID: "t1"})
+				_, err := c.GetSimilarSongs(ctx, "t1", 0)
 				return err
 			}},
 			{"GetSimilarSongs2", func(ctx context.Context, c *Client) error {
-				_, err := c.GetSimilarSongs2(ctx, SimilarSongsParams{ID: "ar1"})
+				_, err := c.GetSimilarSongs2(ctx, "ar1", 0)
 				return err
 			}},
 			{"GetArtistInfo2", func(ctx context.Context, c *Client) error {
@@ -1225,7 +1224,7 @@ func TestDiscoveryAndSonicEndpoints(t *testing.T) {
 				return err
 			}},
 			{"GetSonicSimilarTracks", func(ctx context.Context, c *Client) error {
-				_, err := c.GetSonicSimilarTracks(ctx, SonicSimilarTracksParams{ID: "t1"})
+				_, err := c.GetSonicSimilarTracks(ctx, "t1", 0)
 				return err
 			}},
 			{"FindSonicPath", func(ctx context.Context, c *Client) error {

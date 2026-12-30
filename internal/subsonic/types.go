@@ -221,13 +221,10 @@ type ScanStatus struct {
 
 // ArtistInfo2 represents the artistInfo2 response payload.
 type ArtistInfo2 struct {
-	Biography      string      `json:"biography"`
-	MusicBrainzID  string      `json:"musicBrainzId"`
-	LastFMURL      string      `json:"lastFmUrl"`
-	SmallImageURL  string      `json:"smallImageUrl"`
-	MediumImageURL string      `json:"mediumImageUrl"`
-	LargeImageURL  string      `json:"largeImageUrl"`
-	SimilarArtist  []ArtistID3 `json:"similarArtist"`
+	Biography     string      `json:"biography"`
+	MusicBrainzID string      `json:"musicBrainzId"`
+	LastFMURL     string      `json:"lastFmUrl"`
+	SimilarArtist []ArtistID3 `json:"similarArtist"`
 }
 
 // SonicMatch represents an entry in the top-level sonicMatch array from getSonicSimilarTracks or findSonicPath.

@@ -272,7 +272,7 @@ func TestProjectSonicTrack(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ResolveFields: %v", err)
 			}
-			proj := ProjectSonicTrack(subsonic.SonicMatch{
+			proj := projectSonicTrack(subsonic.SonicMatch{
 				Entry:      subsonic.Child{ID: "t-1", Title: "Song"},
 				Similarity: tc.similarity,
 			}, fields)
@@ -323,7 +323,7 @@ func TestProjectSimilarArtist(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ResolveFields: %v", err)
 			}
-			proj := ProjectSimilarArtist(subsonic.ArtistID3{ID: tc.wireID, Name: "Similar Band"}, fields)
+			proj := projectSimilarArtist(subsonic.ArtistID3{ID: tc.wireID, Name: "Similar Band"}, fields)
 			if proj["id"] != tc.wantID {
 				t.Fatalf("id = %q, want %q", proj["id"], tc.wantID)
 			}

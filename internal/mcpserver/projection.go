@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-
-	"github.com/tomgray/opensubsonic-mcp/internal/subsonic"
 )
 
 // TrackSlimFields is the default field set for list_tracks and nested track collections.
@@ -208,28 +206,6 @@ func ProjectArtist(a Artist, fields []string) map[string]any {
 			out["roles"] = nonNilSlice(a.Roles)
 		}
 	}
-	return out
-}
-
-// ProjectSonicTrack returns a flat projected Track map with similarity (wire values < 0 normalized to nil).
-func ProjectSonicTrack(m subsonic.SonicMatch, fields []string) map[string]any {
-	out := ProjectTrack(TrackFromWire(m.Entry), fields, nil)
-	if m.Similarity < 0 {
-		out["similarity"] = nil
-	} else {
-		out["similarity"] = m.Similarity
-	}
-	return out
-}
-
-// ProjectSimilarArtist returns a projected Artist map with in_library, normalizing sentinel ID "-1" to "".
-func ProjectSimilarArtist(w subsonic.ArtistID3, fields []string) map[string]any {
-	inLibrary := w.ID != "" && w.ID != "-1"
-	if !inLibrary {
-		w.ID = ""
-	}
-	out := ProjectArtist(ArtistFromWire(w), fields)
-	out["in_library"] = inLibrary
 	return out
 }
 

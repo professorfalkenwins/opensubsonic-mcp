@@ -34,17 +34,11 @@ type SongsByGenreParams struct {
 	MusicFolderID string
 }
 
-// SimilarSongsParams configures getSimilarSongs and getSimilarSongs2.
-type SimilarSongsParams struct {
-	ID    string
-	Count int
-}
-
 // ArtistInfo2Params configures getArtistInfo2.
 type ArtistInfo2Params struct {
 	ID                string
 	Count             *int
-	IncludeNotPresent *bool
+	IncludeNotPresent bool
 }
 
 // TopSongsParams configures getTopSongs.
@@ -52,12 +46,6 @@ type TopSongsParams struct {
 	Artist string
 	ID     string
 	Count  int
-}
-
-// SonicSimilarTracksParams configures getSonicSimilarTracks.
-type SonicSimilarTracksParams struct {
-	ID    string
-	Count int
 }
 
 // SonicPathParams configures findSonicPath.
@@ -254,9 +242,9 @@ func (c *Client) GetSongsByGenre(ctx context.Context, p SongsByGenreParams) ([]C
 }
 
 // GetSimilarSongs calls /rest/getSimilarSongs.
-func (c *Client) GetSimilarSongs(ctx context.Context, p SimilarSongsParams) ([]Child, error) {
-	q := idQuery(p.ID)
-	setPosInt(q, "count", p.Count)
+func (c *Client) GetSimilarSongs(ctx context.Context, id string, count int) ([]Child, error) {
+	q := idQuery(id)
+	setPosInt(q, "count", count)
 	resp, err := c.call(ctx, "getSimilarSongs", q, true)
 	if err != nil {
 		return nil, err
@@ -268,9 +256,9 @@ func (c *Client) GetSimilarSongs(ctx context.Context, p SimilarSongsParams) ([]C
 }
 
 // GetSimilarSongs2 calls /rest/getSimilarSongs2.
-func (c *Client) GetSimilarSongs2(ctx context.Context, p SimilarSongsParams) ([]Child, error) {
-	q := idQuery(p.ID)
-	setPosInt(q, "count", p.Count)
+func (c *Client) GetSimilarSongs2(ctx context.Context, id string, count int) ([]Child, error) {
+	q := idQuery(id)
+	setPosInt(q, "count", count)
 	resp, err := c.call(ctx, "getSimilarSongs2", q, true)
 	if err != nil {
 		return nil, err
@@ -285,8 +273,8 @@ func (c *Client) GetSimilarSongs2(ctx context.Context, p SimilarSongsParams) ([]
 func (c *Client) GetArtistInfo2(ctx context.Context, p ArtistInfo2Params) (*ArtistInfo2, error) {
 	q := idQuery(p.ID)
 	setOptInt(q, "count", p.Count)
-	if p.IncludeNotPresent != nil {
-		q.Set("includeNotPresent", strconv.FormatBool(*p.IncludeNotPresent))
+	if p.IncludeNotPresent {
+		q.Set("includeNotPresent", "true")
 	}
 	resp, err := c.call(ctx, "getArtistInfo2", q, true)
 	if err != nil {
@@ -312,9 +300,9 @@ func (c *Client) GetTopSongs(ctx context.Context, p TopSongsParams) ([]Child, er
 }
 
 // GetSonicSimilarTracks calls /rest/getSonicSimilarTracks.
-func (c *Client) GetSonicSimilarTracks(ctx context.Context, p SonicSimilarTracksParams) ([]SonicMatch, error) {
-	q := idQuery(p.ID)
-	setPosInt(q, "count", p.Count)
+func (c *Client) GetSonicSimilarTracks(ctx context.Context, id string, count int) ([]SonicMatch, error) {
+	q := idQuery(id)
+	setPosInt(q, "count", count)
 	resp, err := c.call(ctx, "getSonicSimilarTracks", q, true)
 	if err != nil {
 		return nil, err

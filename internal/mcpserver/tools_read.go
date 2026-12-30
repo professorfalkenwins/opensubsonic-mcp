@@ -736,13 +736,13 @@ func (s *Server) handleGetSimilarTracks(ctx context.Context, _ *mcp.CallToolRequ
 	var songs []subsonic.Child
 	if in.ArtistID != "" {
 		route = "getSimilarSongs2"
-		songs, err = s.client.GetSimilarSongs2(ctx, subsonic.SimilarSongsParams{ID: in.ArtistID, Count: count})
+		songs, err = s.client.GetSimilarSongs2(ctx, in.ArtistID, count)
 	} else {
 		seedID := in.TrackID
 		if seedID == "" {
 			seedID = in.AlbumID
 		}
-		songs, err = s.client.GetSimilarSongs(ctx, subsonic.SimilarSongsParams{ID: seedID, Count: count})
+		songs, err = s.client.GetSimilarSongs(ctx, seedID, count)
 	}
 	m := callMetrics{route: route, upstreamCalls: 1, pagesScanned: 1}
 	if err == nil {
@@ -784,10 +784,10 @@ func (s *Server) handleGetArtistInfo(ctx context.Context, _ *mcp.CallToolRequest
 		return errResult(err.Error())
 	}
 
-	params := subsonic.ArtistInfo2Params{ID: in.ArtistID, Count: &count}
-	if in.IncludeNotPresent {
-		t := true
-		params.IncludeNotPresent = &t
+	params := subsonic.ArtistInfo2Params{
+		ID:                in.ArtistID,
+		Count:             &count,
+		IncludeNotPresent: in.IncludeNotPresent,
 	}
 	info, err := s.client.GetArtistInfo2(ctx, params)
 	m := callMetrics{route: "getArtistInfo2", upstreamCalls: 1, pagesScanned: 1}
@@ -805,7 +805,7 @@ func (s *Server) handleGetArtistInfo(ctx context.Context, _ *mcp.CallToolRequest
 
 	similar := make([]map[string]any, 0, len(info.SimilarArtist))
 	for _, ar := range info.SimilarArtist {
-		similar = append(similar, ProjectSimilarArtist(ar, fields))
+		similar = append(similar, projectSimilarArtist(ar, fields))
 	}
 	var warnings []string
 	if strings.TrimSpace(info.Biography) == "" && len(similar) == 0 {
@@ -927,7 +927,7 @@ func (s *Server) handleGetSonicSimilarTracks(ctx context.Context, _ *mcp.CallToo
 		return errResult(subsonic.ErrSonicSimilarityUnsupported.Error())
 	}
 
-	matches, err := s.client.GetSonicSimilarTracks(ctx, subsonic.SonicSimilarTracksParams{ID: in.TrackID, Count: count})
+	matches, err := s.client.GetSonicSimilarTracks(ctx, in.TrackID, count)
 	m := callMetrics{route: "getSonicSimilarTracks", upstreamCalls: 1, pagesScanned: 1}
 	if err == nil {
 		m.itemsScanned = len(matches)
@@ -940,7 +940,7 @@ func (s *Server) handleGetSonicSimilarTracks(ctx context.Context, _ *mcp.CallToo
 
 	items := make([]map[string]any, 0, len(matches))
 	for _, sm := range matches {
-		items = append(items, ProjectSonicTrack(sm, fields))
+		items = append(items, projectSonicTrack(sm, fields))
 	}
 	var warnings []string
 	if len(items) == 0 {
@@ -994,7 +994,7 @@ func (s *Server) handleGetSonicPath(ctx context.Context, _ *mcp.CallToolRequest,
 
 	items := make([]map[string]any, 0, len(matches))
 	for _, sm := range matches {
-		items = append(items, ProjectSonicTrack(sm, fields))
+		items = append(items, projectSonicTrack(sm, fields))
 	}
 	var warnings []string
 	if len(items) == 0 {
@@ -1006,4 +1006,24 @@ func (s *Server) handleGetSonicPath(ctx context.Context, _ *mcp.CallToolRequest,
 		Route:    "findSonicPath",
 		Warnings: warnings,
 	})
+}
+
+func projectSonicTrack(m subsonic.SonicMatch, fields []string) map[string]any {
+	out := ProjectTrack(TrackFromWire(m.Entry), fields, nil)
+	if m.Similarity < 0 {
+		out["similarity"] = nil
+	} else {
+		out["similarity"] = m.Similarity
+	}
+	return out
+}
+
+func projectSimilarArtist(w subsonic.ArtistID3, fields []string) map[string]any {
+	inLibrary := w.ID != "" && w.ID != "-1"
+	if !inLibrary {
+		w.ID = ""
+	}
+	out := ProjectArtist(ArtistFromWire(w), fields)
+	out["in_library"] = inLibrary
+	return out
 }

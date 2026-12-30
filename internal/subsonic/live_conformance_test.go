@@ -57,11 +57,11 @@ func TestLiveReadEndpoints(t *testing.T) {
 		t.Fatalf("Capabilities: %v", err)
 	}
 	if len(res.Song) > 0 {
-		if _, err := client.GetSimilarSongs(ctx, subsonic.SimilarSongsParams{ID: res.Song[0].ID, Count: 5}); err != nil {
+		if _, err := client.GetSimilarSongs(ctx, res.Song[0].ID, 5); err != nil {
 			t.Fatalf("GetSimilarSongs: %v", err)
 		}
 		if caps.SonicSimilarity {
-			if _, err := client.GetSonicSimilarTracks(ctx, subsonic.SonicSimilarTracksParams{ID: res.Song[0].ID, Count: 5}); err != nil {
+			if _, err := client.GetSonicSimilarTracks(ctx, res.Song[0].ID, 5); err != nil {
 				t.Fatalf("GetSonicSimilarTracks: %v", err)
 			}
 			if len(res.Song) >= 2 {
@@ -73,7 +73,7 @@ func TestLiveReadEndpoints(t *testing.T) {
 	}
 	if len(res.Artist) > 0 {
 		ar := res.Artist[0]
-		if _, err := client.GetSimilarSongs2(ctx, subsonic.SimilarSongsParams{ID: ar.ID, Count: 5}); err != nil {
+		if _, err := client.GetSimilarSongs2(ctx, ar.ID, 5); err != nil {
 			t.Fatalf("GetSimilarSongs2: %v", err)
 		}
 		if _, err := client.GetArtistInfo2(ctx, subsonic.ArtistInfo2Params{ID: ar.ID}); err != nil {
