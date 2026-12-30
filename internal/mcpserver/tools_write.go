@@ -73,12 +73,8 @@ type setScrobbleInput struct {
 	PlayedAt *string `json:"played_at,omitempty" jsonschema:"Optional RFC 3339 timestamp for mode=played (forbidden on now_playing)"`
 }
 
-var (
-	ratingTargetTypes = []string{"track", "album", "artist"}
-	scrobbleModes     = []string{"now_playing", "played"}
-)
-
 func (s *Server) registerWriteTools() {
+	ratingTargetTypes := []string{"track", "album", "artist"}
 	mcp.AddTool[createPlaylistInput, any](s.mcp, &mcp.Tool{
 		Name:        "create_playlist",
 		Description: "Creates a new playlist without modifying existing playlists.",
@@ -150,7 +146,7 @@ func (s *Server) registerWriteTools() {
 	mcp.AddTool[setScrobbleInput, any](s.mcp, &mcp.Tool{
 		Name:        "set_scrobble",
 		Description: "Submits a now_playing update or played scrobble for a track.",
-		InputSchema: schemaFor[setScrobbleInput](withStringEnum("mode", scrobbleModes)),
+		InputSchema: schemaFor[setScrobbleInput](withStringEnum("mode", []string{"now_playing", "played"})),
 		Annotations: annotations(false, true, false, true),
 	}, s.handleSetScrobble)
 

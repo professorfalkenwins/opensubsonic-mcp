@@ -115,6 +115,7 @@ type getPlayQueueInput struct {
 
 func (s *Server) registerReadTools() {
 	ro := annotations(true, false, true, false)
+	playedStateValues := []string{"any", "played", "unplayed"}
 
 	mcp.AddTool[emptyInput, any](s.mcp, &mcp.Tool{
 		Name:        "get_server_info",

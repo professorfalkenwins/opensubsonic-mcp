@@ -448,7 +448,6 @@ var (
 	artistSortValues = []string{
 		"name_asc", "album_count_desc", "rating_desc", "starred_at_desc", "random",
 	}
-	playedStateValues = []string{"any", "played", "unplayed"}
 )
 
 // ListTracks executes compound track discovery per Technical Plan §4.

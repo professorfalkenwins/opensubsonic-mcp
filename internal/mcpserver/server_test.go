@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -1551,10 +1552,7 @@ func TestSchemaValidationRuntimeBehavior(t *testing.T) {
 
 	for _, tc := range fieldTools {
 		t.Run(tc.name+" unknown field", func(t *testing.T) {
-			args := make(map[string]any, len(tc.baseArgs)+1)
-			for k, v := range tc.baseArgs {
-				args[k] = v
-			}
+			args := maps.Clone(tc.baseArgs)
 			args[tc.prop] = []string{"user_rating"}
 			msg := callToolErr(t, tc.name, args)
 			if !strings.Contains(msg, "user_rating") || !strings.Contains(msg, tc.wantValid) {
@@ -1562,10 +1560,7 @@ func TestSchemaValidationRuntimeBehavior(t *testing.T) {
 			}
 		})
 		t.Run(tc.name+" empty fields", func(t *testing.T) {
-			args := make(map[string]any, len(tc.baseArgs)+1)
-			for k, v := range tc.baseArgs {
-				args[k] = v
-			}
+			args := maps.Clone(tc.baseArgs)
 			args[tc.prop] = []string{}
 			callToolErr(t, tc.name, args)
 		})
