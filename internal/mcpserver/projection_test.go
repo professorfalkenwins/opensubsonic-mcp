@@ -16,7 +16,7 @@ func TestResolveFields(t *testing.T) {
 		def       []string
 		allow     []string
 		want      []string
-		wantErr   bool
+		wantErr   string
 	}{
 		{
 			name:      "nil uses default slim set",
@@ -30,14 +30,28 @@ func TestResolveFields(t *testing.T) {
 			requested: []string{},
 			def:       TrackSlimFields,
 			allow:     TrackFullFields,
-			wantErr:   true,
+			wantErr:   "fields must not be empty; omit the parameter to use defaults",
 		},
 		{
-			name:      "unknown field fails fast",
-			requested: []string{"id", "nonexistent"},
+			name:      "unknown track field lists sorted allowlist",
+			requested: []string{"id", "user_rating"},
 			def:       TrackSlimFields,
 			allow:     TrackFullFields,
-			wantErr:   true,
+			wantErr:   `unknown field "user_rating" (valid fields: album, album_id, artist, artist_id, bit_rate, bpm, comment, created, disc_number, display_artist, duration_seconds, genres, id, music_brainz_id, play_count, played, rating, sort_name, starred, starred_at, suffix, title, track_number, year)`,
+		},
+		{
+			name:      "unknown album field lists sorted allowlist",
+			requested: []string{"song_count"},
+			def:       AlbumSlimFields,
+			allow:     AlbumFullFields,
+			wantErr:   `unknown field "song_count" (valid fields: artist, artist_id, created, display_artist, duration_seconds, genres, id, is_compilation, music_brainz_id, name, play_count, played, rating, starred, starred_at, track_count, year)`,
+		},
+		{
+			name:      "unknown artist field lists sorted allowlist",
+			requested: []string{"bio"},
+			def:       ArtistSlimFields,
+			allow:     ArtistFullFields,
+			wantErr:   `unknown field "bio" (valid fields: album_count, id, music_brainz_id, name, rating, roles, sort_name, starred, starred_at)`,
 		},
 		{
 			name:      "id always prepended when omitted",
@@ -69,12 +83,19 @@ func TestResolveFields(t *testing.T) {
 		},
 	}
 
+	origTrack := slices.Clone(TrackFullFields)
+	origAlbum := slices.Clone(AlbumFullFields)
+	origArtist := slices.Clone(ArtistFullFields)
+
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := ResolveFields(tc.requested, tc.def, tc.allow)
-			if tc.wantErr {
+			if tc.wantErr != "" {
 				if err == nil {
-					t.Fatalf("ResolveFields() error = nil, want error")
+					t.Fatalf("ResolveFields() error = nil, want %q", tc.wantErr)
+				}
+				if err.Error() != tc.wantErr {
+					t.Fatalf("ResolveFields() error = %q, want %q", err.Error(), tc.wantErr)
 				}
 				return
 			}
@@ -85,6 +106,16 @@ func TestResolveFields(t *testing.T) {
 				t.Fatalf("ResolveFields() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+
+	if !slices.Equal(TrackFullFields, origTrack) {
+		t.Fatalf("TrackFullFields mutated: got %v, want %v", TrackFullFields, origTrack)
+	}
+	if !slices.Equal(AlbumFullFields, origAlbum) {
+		t.Fatalf("AlbumFullFields mutated: got %v, want %v", AlbumFullFields, origAlbum)
+	}
+	if !slices.Equal(ArtistFullFields, origArtist) {
+		t.Fatalf("ArtistFullFields mutated: got %v, want %v", ArtistFullFields, origArtist)
 	}
 }
 
