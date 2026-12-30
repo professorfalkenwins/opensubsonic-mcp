@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -113,6 +114,58 @@ type getPlayQueueInput struct {
 	Offset      int      `json:"offset,omitempty" jsonschema:"Track offset (default 0)"`
 }
 
+type getSimilarTracksInput struct {
+	TrackID  string   `json:"track_id,omitempty" jsonschema:"Seed track ID (mutually exclusive with album_id and artist_id; routes to getSimilarSongs)"`
+	AlbumID  string   `json:"album_id,omitempty" jsonschema:"Seed album ID (mutually exclusive with track_id and artist_id; routes to getSimilarSongs)"`
+	ArtistID string   `json:"artist_id,omitempty" jsonschema:"Seed artist ID (mutually exclusive with track_id and album_id; routes to getSimilarSongs2)"`
+	Count    *int     `json:"count,omitempty" jsonschema:"Maximum similar tracks to return (default 50, 1-500)"`
+	Fields   []string `json:"fields,omitempty" jsonschema:"Selectable Track fields (omit for slim default)"`
+}
+
+type getArtistInfoInput struct {
+	ArtistID          string   `json:"artist_id" jsonschema:"OpenSubsonic artist ID"`
+	Count             *int     `json:"count,omitempty" jsonschema:"Maximum similar artists to return (default 20, 0-500)"`
+	IncludeNotPresent bool     `json:"include_not_present,omitempty" jsonschema:"Include similar artists not present in the local library (default false)"`
+	ArtistFields      []string `json:"artist_fields,omitempty" jsonschema:"Selectable Artist fields for similar_artists (omit for slim default)"`
+}
+
+type getTopTracksInput struct {
+	ArtistID string   `json:"artist_id,omitempty" jsonschema:"Artist ID (mutually exclusive with artist; uses topSongsByArtistId when supported)"`
+	Artist   string   `json:"artist,omitempty" jsonschema:"Artist name (mutually exclusive with artist_id)"`
+	Count    *int     `json:"count,omitempty" jsonschema:"Maximum top tracks to return (default 50, 1-500)"`
+	Fields   []string `json:"fields,omitempty" jsonschema:"Selectable Track fields (omit for slim default)"`
+}
+
+type getSonicSimilarTracksInput struct {
+	TrackID string   `json:"track_id" jsonschema:"Seed track ID"`
+	Count   *int     `json:"count,omitempty" jsonschema:"Maximum similar tracks to return (default 10, 1-500)"`
+	Fields  []string `json:"fields,omitempty" jsonschema:"Selectable Track fields (omit for slim default)"`
+}
+
+type getSonicPathInput struct {
+	StartTrackID string   `json:"start_track_id" jsonschema:"Starting track ID"`
+	EndTrackID   string   `json:"end_track_id" jsonschema:"Ending track ID"`
+	Count        *int     `json:"count,omitempty" jsonschema:"Maximum tracks in the path (default 25, 1-500)"`
+	Fields       []string `json:"fields,omitempty" jsonschema:"Selectable Track fields (omit for slim default)"`
+}
+
+type discoveryTracksResult struct {
+	Items    []map[string]any `json:"items"`
+	Returned int              `json:"returned"`
+	Route    string           `json:"route"`
+	Warnings []string         `json:"warnings,omitempty"`
+}
+
+type artistInfoResult struct {
+	ArtistID       string           `json:"artist_id"`
+	Biography      string           `json:"biography"`
+	MusicBrainzID  string           `json:"music_brainz_id"`
+	LastFMURL      string           `json:"last_fm_url"`
+	SimilarArtists []map[string]any `json:"similar_artists"`
+	Route          string           `json:"route"`
+	Warnings       []string         `json:"warnings,omitempty"`
+}
+
 func (s *Server) registerReadTools() {
 	ro := annotations(true, false, true, false)
 	playedStateValues := []string{"any", "played", "unplayed"}
@@ -213,6 +266,36 @@ func (s *Server) registerReadTools() {
 		Description: "Returns whether a library scan is active and the total indexed item count.",
 		Annotations: ro,
 	}, s.handleGetScanStatus)
+
+	mcp.AddTool[getSimilarTracksInput, any](s.mcp, &mcp.Tool{
+		Name:        "get_similar_tracks",
+		Description: "Returns tracks similar to a track, album, or artist using server-side similarity (routes artist_id to getSimilarSongs2 and track_id/album_id to getSimilarSongs).",
+		Annotations: ro,
+	}, s.handleGetSimilarTracks)
+
+	mcp.AddTool[getArtistInfoInput, any](s.mcp, &mcp.Tool{
+		Name:        "get_artist_info",
+		Description: "Returns artist biography, external identifiers, and similar artists (omitting image URLs; normalizes non-library sentinel ID \"-1\" to \"\").",
+		Annotations: ro,
+	}, s.handleGetArtistInfo)
+
+	mcp.AddTool[getTopTracksInput, any](s.mcp, &mcp.Tool{
+		Name:        "get_top_tracks",
+		Description: "Returns an artist's top tracks by artist_id (via topSongsByArtistId or getArtist fallback) or artist name.",
+		Annotations: ro,
+	}, s.handleGetTopTracks)
+
+	mcp.AddTool[getSonicSimilarTracksInput, any](s.mcp, &mcp.Tool{
+		Name:        "get_sonic_similar_tracks",
+		Description: "Returns tracks sonically similar to a track with normalized similarity scores (requires sonicSimilarity v1).",
+		Annotations: ro,
+	}, s.handleGetSonicSimilarTracks)
+
+	mcp.AddTool[getSonicPathInput, any](s.mcp, &mcp.Tool{
+		Name:        "get_sonic_path",
+		Description: "Returns a sonic path of tracks between start_track_id and end_track_id with normalized similarity scores (requires sonicSimilarity v1).",
+		Annotations: ro,
+	}, s.handleGetSonicPath)
 }
 
 func (s *Server) handleGetServerInfo(ctx context.Context, _ *mcp.CallToolRequest, _ emptyInput) (*mcp.CallToolResult, any, error) {
@@ -608,4 +691,319 @@ func paginateTracks(entries []subsonic.Child, fields []string, limit, offset int
 		Route:        route,
 		Total:        &total,
 	}
+}
+
+func validateCount(countPtr *int, def, minVal, maxVal int) (int, error) {
+	count := def
+	if countPtr != nil {
+		count = *countPtr
+	}
+	if count < minVal || count > maxVal {
+		return 0, fmt.Errorf("count must be between %d and %d (got %d)", minVal, maxVal, count)
+	}
+	return count, nil
+}
+
+func (s *Server) handleGetSimilarTracks(ctx context.Context, _ *mcp.CallToolRequest, in getSimilarTracksInput) (*mcp.CallToolResult, any, error) {
+	start := time.Now()
+	present := 0
+	for _, pair := range []struct{ name, val string }{
+		{"track_id", in.TrackID},
+		{"album_id", in.AlbumID},
+		{"artist_id", in.ArtistID},
+	} {
+		if pair.val == "" {
+			continue
+		}
+		if strings.TrimSpace(pair.val) == "" {
+			return errResult(fmt.Sprintf("%s must not be empty or whitespace", pair.name))
+		}
+		present++
+	}
+	if present != 1 {
+		return errResult("specify exactly one of track_id, album_id, or artist_id")
+	}
+	count, err := validateCount(in.Count, 50, 1, maxWindow)
+	if err != nil {
+		return errResult(err.Error())
+	}
+	fields, err := ResolveFields(in.Fields, TrackSlimFields, TrackFullFields)
+	if err != nil {
+		return errResult(err.Error())
+	}
+
+	route := "getSimilarSongs"
+	var songs []subsonic.Child
+	if in.ArtistID != "" {
+		route = "getSimilarSongs2"
+		songs, err = s.client.GetSimilarSongs2(ctx, subsonic.SimilarSongsParams{ID: in.ArtistID, Count: count})
+	} else {
+		seedID := in.TrackID
+		if seedID == "" {
+			seedID = in.AlbumID
+		}
+		songs, err = s.client.GetSimilarSongs(ctx, subsonic.SimilarSongsParams{ID: seedID, Count: count})
+	}
+	m := callMetrics{route: route, upstreamCalls: 1, pagesScanned: 1}
+	if err == nil {
+		m.itemsScanned = len(songs)
+		m.itemsMatched = len(songs)
+	}
+	s.logCall("get_similar_tracks", start, m, err)
+	if err != nil {
+		return errResult(err.Error())
+	}
+
+	items := make([]map[string]any, 0, len(songs))
+	for _, sg := range songs {
+		items = append(items, ProjectTrack(TrackFromWire(sg), fields, nil))
+	}
+	var warnings []string
+	if len(items) == 0 {
+		warnings = []string{"no similar tracks returned; the server may not have an external metadata provider (such as Last.fm or ListenBrainz) configured or similarity data for this item"}
+	}
+	return jsonResult(discoveryTracksResult{
+		Items:    items,
+		Returned: len(items),
+		Route:    route,
+		Warnings: warnings,
+	})
+}
+
+func (s *Server) handleGetArtistInfo(ctx context.Context, _ *mcp.CallToolRequest, in getArtistInfoInput) (*mcp.CallToolResult, any, error) {
+	start := time.Now()
+	if strings.TrimSpace(in.ArtistID) == "" {
+		return errResult("artist_id must not be empty or whitespace")
+	}
+	count, err := validateCount(in.Count, 20, 0, maxWindow)
+	if err != nil {
+		return errResult(err.Error())
+	}
+	fields, err := ResolveFields(in.ArtistFields, ArtistSlimFields, ArtistFullFields)
+	if err != nil {
+		return errResult(err.Error())
+	}
+
+	params := subsonic.ArtistInfo2Params{ID: in.ArtistID, Count: &count}
+	if in.IncludeNotPresent {
+		t := true
+		params.IncludeNotPresent = &t
+	}
+	info, err := s.client.GetArtistInfo2(ctx, params)
+	m := callMetrics{route: "getArtistInfo2", upstreamCalls: 1, pagesScanned: 1}
+	if err == nil && info != nil {
+		m.itemsScanned = len(info.SimilarArtist)
+		m.itemsMatched = len(info.SimilarArtist)
+	}
+	s.logCall("get_artist_info", start, m, err)
+	if err != nil {
+		return errResult(err.Error())
+	}
+	if info == nil {
+		info = &subsonic.ArtistInfo2{}
+	}
+
+	similar := make([]map[string]any, 0, len(info.SimilarArtist))
+	for _, ar := range info.SimilarArtist {
+		similar = append(similar, ProjectSimilarArtist(ar, fields))
+	}
+	var warnings []string
+	if strings.TrimSpace(info.Biography) == "" && len(similar) == 0 {
+		warnings = []string{"artist biography and similar artists are empty; the server may not have an external metadata provider (such as Last.fm or ListenBrainz) configured"}
+	}
+	return jsonResult(artistInfoResult{
+		ArtistID:       in.ArtistID,
+		Biography:      info.Biography,
+		MusicBrainzID:  info.MusicBrainzID,
+		LastFMURL:      info.LastFMURL,
+		SimilarArtists: similar,
+		Route:          "getArtistInfo2",
+		Warnings:       warnings,
+	})
+}
+
+func (s *Server) handleGetTopTracks(ctx context.Context, _ *mcp.CallToolRequest, in getTopTracksInput) (*mcp.CallToolResult, any, error) {
+	start := time.Now()
+	if in.ArtistID != "" && strings.TrimSpace(in.ArtistID) == "" {
+		return errResult("artist_id must not be empty or whitespace")
+	}
+	if in.Artist != "" && strings.TrimSpace(in.Artist) == "" {
+		return errResult("artist must not be empty or whitespace")
+	}
+	if (in.ArtistID != "") == (in.Artist != "") {
+		return errResult("specify exactly one of artist_id or artist")
+	}
+	count, err := validateCount(in.Count, 50, 1, maxWindow)
+	if err != nil {
+		return errResult(err.Error())
+	}
+	fields, err := ResolveFields(in.Fields, TrackSlimFields, TrackFullFields)
+	if err != nil {
+		return errResult(err.Error())
+	}
+
+	route := "getTopSongs"
+	m := callMetrics{route: route, upstreamCalls: 1, pagesScanned: 1}
+	var songs []subsonic.Child
+
+	if in.Artist != "" {
+		songs, err = s.client.GetTopSongs(ctx, subsonic.TopSongsParams{Artist: strings.TrimSpace(in.Artist), Count: count})
+	} else {
+		caps, capErr := s.client.Capabilities(ctx)
+		if capErr != nil {
+			s.logCall("get_top_tracks", start, callMetrics{route: "getOpenSubsonicExtensions", upstreamCalls: 1}, capErr)
+			return errResult(capErr.Error())
+		}
+		if caps.TopSongsByArtistID {
+			songs, err = s.client.GetTopSongs(ctx, subsonic.TopSongsParams{ID: in.ArtistID, Count: count})
+		} else {
+			route = "getArtist+getTopSongs"
+			m.route = route
+			ar, arErr := s.client.GetArtist(ctx, in.ArtistID)
+			if arErr != nil {
+				s.logCall("get_top_tracks", start, m, arErr)
+				return errResult(arErr.Error())
+			}
+			if ar == nil {
+				nfErr := errors.New("artist not found")
+				s.logCall("get_top_tracks", start, m, nfErr)
+				return errResult(nfErr.Error())
+			}
+			if strings.TrimSpace(ar.Name) == "" {
+				nameErr := errors.New("artist name is empty; cannot fall back to getTopSongs by name")
+				s.logCall("get_top_tracks", start, m, nameErr)
+				return errResult(nameErr.Error())
+			}
+			m.upstreamCalls = 2
+			songs, err = s.client.GetTopSongs(ctx, subsonic.TopSongsParams{Artist: ar.Name, Count: count})
+		}
+	}
+	if err == nil {
+		m.itemsScanned = len(songs)
+		m.itemsMatched = len(songs)
+	}
+	s.logCall("get_top_tracks", start, m, err)
+	if err != nil {
+		return errResult(err.Error())
+	}
+
+	items := make([]map[string]any, 0, len(songs))
+	for _, sg := range songs {
+		items = append(items, ProjectTrack(TrackFromWire(sg), fields, nil))
+	}
+	var warnings []string
+	if len(items) == 0 {
+		warnings = []string{"no top tracks returned; the server may lack an external metadata provider — try list_tracks with artist_id and sort_by=\"play_count_desc\" or sort_by=\"rating_desc\""}
+	}
+	return jsonResult(discoveryTracksResult{
+		Items:    items,
+		Returned: len(items),
+		Route:    route,
+		Warnings: warnings,
+	})
+}
+
+func (s *Server) handleGetSonicSimilarTracks(ctx context.Context, _ *mcp.CallToolRequest, in getSonicSimilarTracksInput) (*mcp.CallToolResult, any, error) {
+	start := time.Now()
+	if strings.TrimSpace(in.TrackID) == "" {
+		return errResult("track_id must not be empty or whitespace")
+	}
+	count, err := validateCount(in.Count, 10, 1, maxWindow)
+	if err != nil {
+		return errResult(err.Error())
+	}
+	fields, err := ResolveFields(in.Fields, TrackSlimFields, TrackFullFields)
+	if err != nil {
+		return errResult(err.Error())
+	}
+
+	caps, err := s.client.Capabilities(ctx)
+	if err != nil {
+		s.logCall("get_sonic_similar_tracks", start, callMetrics{route: "getOpenSubsonicExtensions", upstreamCalls: 1}, err)
+		return errResult(err.Error())
+	}
+	if !caps.SonicSimilarity {
+		s.logCall("get_sonic_similar_tracks", start, callMetrics{route: "getSonicSimilarTracks"}, subsonic.ErrSonicSimilarityUnsupported)
+		return errResult(subsonic.ErrSonicSimilarityUnsupported.Error())
+	}
+
+	matches, err := s.client.GetSonicSimilarTracks(ctx, subsonic.SonicSimilarTracksParams{ID: in.TrackID, Count: count})
+	m := callMetrics{route: "getSonicSimilarTracks", upstreamCalls: 1, pagesScanned: 1}
+	if err == nil {
+		m.itemsScanned = len(matches)
+		m.itemsMatched = len(matches)
+	}
+	s.logCall("get_sonic_similar_tracks", start, m, err)
+	if err != nil {
+		return errResult(err.Error())
+	}
+
+	items := make([]map[string]any, 0, len(matches))
+	for _, sm := range matches {
+		items = append(items, ProjectSonicTrack(sm, fields))
+	}
+	var warnings []string
+	if len(items) == 0 {
+		warnings = []string{"no sonically similar tracks returned; this track may not be analyzed by the sonic similarity provider yet"}
+	}
+	return jsonResult(discoveryTracksResult{
+		Items:    items,
+		Returned: len(items),
+		Route:    "getSonicSimilarTracks",
+		Warnings: warnings,
+	})
+}
+
+func (s *Server) handleGetSonicPath(ctx context.Context, _ *mcp.CallToolRequest, in getSonicPathInput) (*mcp.CallToolResult, any, error) {
+	start := time.Now()
+	if strings.TrimSpace(in.StartTrackID) == "" {
+		return errResult("start_track_id must not be empty or whitespace")
+	}
+	if strings.TrimSpace(in.EndTrackID) == "" {
+		return errResult("end_track_id must not be empty or whitespace")
+	}
+	count, err := validateCount(in.Count, 25, 1, maxWindow)
+	if err != nil {
+		return errResult(err.Error())
+	}
+	fields, err := ResolveFields(in.Fields, TrackSlimFields, TrackFullFields)
+	if err != nil {
+		return errResult(err.Error())
+	}
+
+	caps, err := s.client.Capabilities(ctx)
+	if err != nil {
+		s.logCall("get_sonic_path", start, callMetrics{route: "getOpenSubsonicExtensions", upstreamCalls: 1}, err)
+		return errResult(err.Error())
+	}
+	if !caps.SonicSimilarity {
+		s.logCall("get_sonic_path", start, callMetrics{route: "findSonicPath"}, subsonic.ErrSonicSimilarityUnsupported)
+		return errResult(subsonic.ErrSonicSimilarityUnsupported.Error())
+	}
+
+	matches, err := s.client.FindSonicPath(ctx, subsonic.SonicPathParams{StartSongID: in.StartTrackID, EndSongID: in.EndTrackID, Count: count})
+	m := callMetrics{route: "findSonicPath", upstreamCalls: 1, pagesScanned: 1}
+	if err == nil {
+		m.itemsScanned = len(matches)
+		m.itemsMatched = len(matches)
+	}
+	s.logCall("get_sonic_path", start, m, err)
+	if err != nil {
+		return errResult(err.Error())
+	}
+
+	items := make([]map[string]any, 0, len(matches))
+	for _, sm := range matches {
+		items = append(items, ProjectSonicTrack(sm, fields))
+	}
+	var warnings []string
+	if len(items) == 0 {
+		warnings = []string{"no sonic path returned; the tracks may not be analyzed yet or no path exists within the requested count"}
+	}
+	return jsonResult(discoveryTracksResult{
+		Items:    items,
+		Returned: len(items),
+		Route:    "findSonicPath",
+		Warnings: warnings,
+	})
 }

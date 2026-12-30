@@ -251,3 +251,88 @@ func TestWireConversionsAndProjection(t *testing.T) {
 		}
 	})
 }
+
+func TestProjectSonicTrack(t *testing.T) {
+	tests := []struct {
+		name       string
+		similarity float64
+		fields     []string
+		wantNil    bool
+		wantVal    float64
+	}{
+		{name: "positive similarity score", similarity: 0.95, fields: []string{"title"}, wantVal: 0.95},
+		{name: "zero similarity preserved as numeric 0", similarity: 0.0, fields: []string{"title"}, wantVal: 0.0},
+		{name: "sentinel -1 normalized to null", similarity: -1.0, fields: []string{"title"}, wantNil: true},
+		{name: "negative similarity normalized to null", similarity: -0.5, fields: []string{"title"}, wantNil: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fields, err := ResolveFields(tc.fields, TrackSlimFields, TrackFullFields)
+			if err != nil {
+				t.Fatalf("ResolveFields: %v", err)
+			}
+			proj := ProjectSonicTrack(subsonic.SonicMatch{
+				Entry:      subsonic.Child{ID: "t-1", Title: "Song"},
+				Similarity: tc.similarity,
+			}, fields)
+			raw, err := json.Marshal(proj)
+			if err != nil {
+				t.Fatalf("Marshal: %v", err)
+			}
+			var m map[string]any
+			if err := json.Unmarshal(raw, &m); err != nil {
+				t.Fatalf("Unmarshal: %v", err)
+			}
+			if m["id"] != "t-1" || m["title"] != "Song" {
+				t.Fatalf("unexpected projected track fields: %v", m)
+			}
+			v, exists := m["similarity"]
+			if !exists {
+				t.Fatalf("similarity key missing from %v", m)
+			}
+			if tc.wantNil {
+				if v != nil {
+					t.Fatalf("similarity = %#v, want nil", v)
+				}
+				return
+			}
+			got, ok := v.(float64)
+			if !ok || got != tc.wantVal {
+				t.Fatalf("similarity = %#v, want %v", v, tc.wantVal)
+			}
+		})
+	}
+}
+
+func TestProjectSimilarArtist(t *testing.T) {
+	tests := []struct {
+		name      string
+		wireID    string
+		wantID    string
+		wantInLib bool
+	}{
+		{name: "library artist keeps id and in_library true", wireID: "ar-2", wantID: "ar-2", wantInLib: true},
+		{name: "sentinel -1 normalized to empty id and in_library false", wireID: "-1", wantID: "", wantInLib: false},
+		{name: "empty id yields in_library false", wireID: "", wantID: "", wantInLib: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fields, err := ResolveFields([]string{"name"}, ArtistSlimFields, ArtistFullFields)
+			if err != nil {
+				t.Fatalf("ResolveFields: %v", err)
+			}
+			proj := ProjectSimilarArtist(subsonic.ArtistID3{ID: tc.wireID, Name: "Similar Band"}, fields)
+			if proj["id"] != tc.wantID {
+				t.Fatalf("id = %q, want %q", proj["id"], tc.wantID)
+			}
+			if proj["name"] != "Similar Band" {
+				t.Fatalf("name = %q, want Similar Band", proj["name"])
+			}
+			if proj["in_library"] != tc.wantInLib {
+				t.Fatalf("in_library = %v, want %v", proj["in_library"], tc.wantInLib)
+			}
+		})
+	}
+}
