@@ -1,8 +1,8 @@
 # Tools
 
-`opensubsonic-mcp` exposes 26 MCP tools: 13 read-only tools and 13 write tools.
+`opensubsonic-mcp` exposes 31 MCP tools: 18 read-only tools and 13 write tools.
 
-## Read Tools (13)
+## Read Tools (18)
 
 | Tool | Description |
 | :--- | :--- |
@@ -19,6 +19,11 @@
 | `list_playlists` | Returns paginated playlist summaries. |
 | `get_play_queue` | Returns the saved cross-device play queue and paginated tracks with 0-based indices. |
 | `get_scan_status` | Returns whether a library scan is active and the total indexed item count. |
+| `get_similar_tracks` | Returns tracks similar to a track, album, or artist using server-side similarity. |
+| `get_artist_info` | Returns artist biography, external IDs, and similar artists. |
+| `get_top_tracks` | Returns an artist's top tracks by artist ID or name. |
+| `get_sonic_similar_tracks` | Returns sonically similar tracks with scores (requires `sonicSimilarity` v1). |
+| `get_sonic_path` | Returns a sonic path between two tracks with scores (requires `sonicSimilarity` v1). |
 
 ## Write Tools (13)
 

@@ -105,15 +105,15 @@ It connects an AI agent harness (such as Claude Code, Antigravity, or Cursor) to
 
 #### `internal/subsonic`
 
-Stdlib `net/http` client targeting OpenSubsonic JSON endpoints (`v=1.16.1`, `f=json`, `c=opensubsonic-mcp`) joined via `url.JoinPath`. Implements 17 read methods (`retrySafe: true`) and 10 write methods (`retrySafe: false`).
+Stdlib `net/http` client targeting OpenSubsonic JSON endpoints (`v=1.16.1`, `f=json`, `c=opensubsonic-mcp`) joined via `url.JoinPath`. Implements 23 read methods (`retrySafe: true`) and 10 write methods (`retrySafe: false`).
 
 *   **Authentication:** Uses either salted MD5 (`u`, 8-byte / 16 lowercase hex char `crypto/rand` salt `s`, `t = md5(password + s)`) per [OpenSubsonic authentication](https://opensubsonic.github.io/docs/api-reference/#authentication), or mutually exclusive [`apiKeyAuthentication`](https://opensubsonic.github.io/docs/extensions/apikeyauthentication/) (`apiKey`, omitting `u`).
-*   **Lazy capability probe:** Guards cached flags (`formPost`, `indexBasedQueue`, `apiKeyAuthentication`; case-sensitive names, merging duplicate entries for version `1`) with `sync.Mutex`.
+*   **Lazy capability probe:** Guards cached flags (`formPost`, `indexBasedQueue`, `apiKeyAuthentication`, `topSongsByArtistId`, `sonicSimilarity`; case-sensitive names, merging duplicate entries for version `1`) with `sync.Mutex`.
     *   On a cache miss, unlocks during I/O and sends unauthenticated `GET /rest/getOpenSubsonicExtensions?v=1.16.1&c=opensubsonic-mcp&f=json` (`min(30s, callerCtx)`, `15s`/attempt, max 2 retries). `ping` runs only in `get_server_info`; `GetOpenSubsonicExtensions` skips the probe guard.
     *   Cold-start callers may send one duplicate ~200-byte `GET` before caching completes; cancelling a caller aborts its probe immediately, and no credentials are sent before success:
         1. Transient transport / HTTP `429`/`502`/`503`/`504` retry (up to 2 times); other `5xx` fail without retry. Neither caches or downgrades.
         2. HTTP `401`/`403` (`ErrProxyAuth`), HTTP `404` / `200` non-JSON / missing `subsonic-response` (`ErrInvalidEndpoint`), and JSON `status: "failed"` (`*APIError`) fail fast without caching or sending credentials.
-        3. HTTP `200` `status: "ok"` caches all three flags for the process lifetime (absent/empty `openSubsonicExtensions` caches all `false`). If `apiKey` auth is configured and `apiKeyAuthentication` is absent, returns `ErrAPIKeyUnsupported` before sending `apiKey`.
+        3. HTTP `200` `status: "ok"` caches all five flags for the process lifetime (absent/empty `openSubsonicExtensions` caches all `false`). If `apiKey` auth is configured and `apiKeyAuthentication` is absent, returns `ErrAPIKeyUnsupported` before sending `apiKey`.
 *   **Transport, redirects & limits:**
     *   **`POST` vs. `GET`:** When `formPost = true`, sends all authenticated calls as `POST` (`application/x-www-form-urlencoded`, never downgrading failed `POST`s to `GET`). Otherwise uses single-request `GET` when the encoded URL is `<= 2048` bytes, failing fast with `ErrURLTooLong` and batch-splitting guidance above that limit.
     *   **Redirects:** Sets `CheckRedirect` to return `http.ErrUseLastResponse`; rejects any `3xx` immediately after `Do`, closing `resp.Body` and returning `ErrRedirect` pointing to `OPENSUBSONIC_URL` without echoing `Location`.
@@ -126,7 +126,7 @@ Stdlib `net/http` client targeting OpenSubsonic JSON endpoints (`v=1.16.1`, `f=j
     | Single-call tools (incl. `start_scan`, `get_scan_status`) | `min(30s, callerCtx)` | `min(15s, remaining)` |
     | Multi-page scan loops (`list_tracks`, `list_albums`, `list_artists`) | `min(--scan-timeout [25s], callerCtx)` | `min(15s, remaining)` |
 
-    *   **Retry scope:** Max 2 retries (3 total attempts) only when `retrySafe: true` (all 17 read endpoints; the 10 write endpoints are never retried, and `POST` form bodies are rebuilt per attempt).
+    *   **Retry scope:** Max 2 retries (3 total attempts) only when `retrySafe: true` (all 23 read endpoints; the 10 write endpoints are never retried, and `POST` form bodies are rebuilt per attempt).
     *   **Triggers & backoff:** Retries transient transport errors, per-attempt timeouts while overall deadline remains, and HTTP `429`/`502`/`503`/`504` using `200ms`/`600ms` `±20%` jittered backoff. Honors `429 Retry-After` (delta-seconds or RFC 9110 HTTP-date; clamps `<= 0`/past to `0`, fails immediately if exceeding remaining deadline, falls back to default backoff if unparseable).
     *   **Non-retryable:** Subsonic errors, other non-2xx statuses (`400`/`401`/`403`/`404`/`405`/`500`/`501`), `ErrResponseTooLarge`, and JSON decode errors.
 
@@ -188,6 +188,7 @@ All tool names, inputs, `fields` enums, and outputs use one `snake_case` ID3 voc
 | `PlayQueue` | Full header always: `current_index, current_track_id, position_ms, username, changed` (+ paginated `tracks` in `get_play_queue`) | — | none |
 
 *   **Helper schemas (no `fields` selector):** `ServerInfo` (`type, server_version, subsonic_version, open_subsonic, extensions` with `{name, versions}` elements), `ScanStatus` (`scanning, count`), `MusicFolder` (`id, name`; `id` normalizes wire string or integer IDs via `StringID` in `internal/subsonic/timestamp.go` to `string`), and `Genre` (`name, track_count, album_count` — no `id`). `list_music_folders`, `list_genres`, and `list_playlists` take no `fields`.
+*   **Discovery & sonic extensions:** `get_artist_info` returns `{artist_id, biography, music_brainz_id, last_fm_url, similar_artists, route, warnings?}` (omits image URLs, keeps raw `biography`, and attaches `in_library: bool` to each projected `similar_artists` entry while normalizing sentinel wire `id: "-1"` to `""`). `get_sonic_similar_tracks` and `get_sonic_path` flatten `similarity` onto each projected `Track`, normalizing negative wire sentinel values (such as `-1`) to JSON `null`.
 *   **Projection rules:** `id` is always included on selectable entities (`index` on `get_playlist` and `get_play_queue` tracks). The `fields`, `track_fields`, and `album_fields` JSON schemas expose alphabetically sorted `items.enum`, set `minItems: 1` (leaving `uniqueItems` unset so duplicate names deduplicate silently preserving first-seen order, and preserving `type: ["null", "array"]` so omitted/`null` values use defaults), and describe default vs. additional fields in domain order (noting `id`, and `index` on `get_playlist`/`get_play_queue`, are always included). Empty arrays (`[]`) and unknown field names return `IsError: true` listing valid field names (`go-sdk` upfront schema validation at the MCP boundary, and `unknown field "<name>" (valid fields: <sorted>)` in `ResolveFields` as the Go-level fallback).
 *   **Top-level response shapes:** `get_track` returns a flat projected `Track`; `get_album` and `get_artist` return a flat full parent header (`Default` + `Additional` fields) plus an unpaginated `tracks` or `albums` array; `get_playlist` and `get_play_queue` return a flat full parent header plus a nested `tracks` pagination envelope.
 
@@ -207,9 +208,9 @@ Every tool sets all four `ToolAnnotations` explicitly (`ReadOnlyHint` = `RO`, `D
 *   **Playlist serialization:** `add_playlist_tracks`, `update_playlist_metadata`, `remove_playlist_tracks`, and `delete_playlist` serialize via one in-process `playlistMu sync.Mutex` (held across both `GetPlaylist` and `UpdatePlaylist` in `remove_playlist_tracks`; `get_playlist` does not acquire it, and `Lock` does not preempt on `ctx.Done()` while queued).
 *   **Permission errors:** Upstream Error `50` (`readonly: true` playlists, missing `adminRole` on `start_scan`, or insufficient permission) maps uniformly to permission denied (§5).
 
-#### Read Tools (13)
+#### Read Tools (18)
 
-All 13 read tools carry annotations `RO: true / Destr: false / Idemp: true / Open: false`.
+All 18 read tools carry annotations `RO: true / Destr: false / Idemp: true / Open: false`.
 
 | Tool Name | Upstream Endpoint(s) | Key Behavioral Contract |
 | :--- | :--- | :--- |
@@ -226,6 +227,11 @@ All 13 read tools carry annotations `RO: true / Destr: false / Idemp: true / Ope
 | `list_playlists` | `getPlaylists` | Input `{limit?, offset?}`. Local slice-paginated playlist summaries (`route: "getPlaylists"`). |
 | `get_play_queue` | `getPlayQueueByIndex` / `getPlayQueue` | Input `{track_fields?, limit?, offset?}`. Full header + paginated `tracks` (slim default) with 0-based `index`; see edge cases below. |
 | `get_scan_status` | `getScanStatus` | Input `{}`. Returns `{scanning, count}`. |
+| `get_similar_tracks` | `getSimilarSongs2` / `getSimilarSongs` | Mutually exclusive `track_id`, `album_id`, or `artist_id` (`artist_id` → `getSimilarSongs2`; `track_id`/`album_id` → `getSimilarSongs`); `count` (`1..500`, default `50`); `fields` (slim default). Ignores `OPENSUBSONIC_MUSIC_FOLDER_ID`; preserves upstream order; emits `warnings` on empty results. |
+| `get_artist_info` | `getArtistInfo2` | Input `{artist_id, count? (0..500, default 20; sent explicitly incl. 0), include_not_present? (default false), artist_fields? (slim default)}`. Omits image URLs; keeps raw `biography`; adds `in_library` normalizing sentinel `"-1"` to `""`; emits `warnings` when `biography == "" && len(similar_artists) == 0`. |
+| `get_top_tracks` | `getTopSongs` / `getArtist+getTopSongs` | Mutually exclusive `artist_id` or `artist` (trimmed); `count` (`1..500`, default `50`); `fields` (slim default). Uses `id` directly when `topSongsByArtistId` v1 is cached, else resolves name via `getArtist`; preserves upstream order; warns on empty results pointing to `list_tracks`. |
+| `get_sonic_similar_tracks` | `getSonicSimilarTracks` | Input `{track_id, count? (1..500, default 10), fields? (slim default)}`. Requires `sonicSimilarity` v1 (`ErrSonicSimilarityUnsupported` otherwise). Returns flat projected `Track` + `similarity` (`< 0` → `null`); warns on empty results. |
+| `get_sonic_path` | `findSonicPath` | Input `{start_track_id, end_track_id, count? (1..500, default 25), fields? (slim default)}`. Passes identical start/end IDs through; requires `sonicSimilarity` v1. Returns flat projected `Track` + `similarity` (`< 0` → `null`); warns on empty results. |
 
 #### Write Tools (13)
 
@@ -343,6 +349,7 @@ Results from every route pass through the same AND-combined local predicates (ex
     | Body or `Content-Length > --max-response-bytes` | Non-retryable payload limit exceeded (`ErrResponseTooLarge`) |
     | Non-`formPost` `GET` URL `> 2048` bytes | Batch-splitting guidance (`ErrURLTooLong`) |
     | `apiKey` auth without `apiKeyAuthentication` | Advise username/password auth or server upgrade (`ErrAPIKeyUnsupported`) |
+    | Sonic similarity without `sonicSimilarity` v1 | Direct caller to `get_similar_tracks` (`ErrSonicSimilarityUnsupported`) |
     | Transient network / HTTP `429`/`5xx` | Upstream unavailable error |
 
 *   **Indeterminate write outcomes:** When a mutating tool (`retrySafe = false`) fails on a transport timeout, connection reset, or HTTP `502`/`504`, return `ErrIndeterminateWrite` instructing the agent to inspect live state (`list_playlists`, `get_playlist`, `get_play_queue`, `get_track`, `get_album`, `get_artist`, or `get_scan_status`) before retrying. HTTP `429` and `503` are not indeterminate.
@@ -389,7 +396,7 @@ Results from every route pass through the same AND-combined local predicates (ex
 
 *   **Pros:** Pre-existing Subsonic structs and endpoint wrappers.
 *   **Cons:** As checked 2026-12-19, both omit `context.Context` on core `Client` methods, use `map[string]string` (unsuited for repeated keys like `songIndexToRemove`/`songIdToAdd`), and lack `apiKeyAuthentication` and `*url.Error` secret redaction (`delucks/go-subsonic` also lacks `formPost` and `indexBasedQueue`).
-*   **Reason for Rejection:** An stdlib `net/http` client scoped to 27 endpoints avoids third-party dependencies while supporting `context.Context`, repeated form keys, `formPost`, `apiKeyAuthentication`, and custom redaction.
+*   **Reason for Rejection:** An stdlib `net/http` client scoped to 33 endpoints avoids third-party dependencies while supporting `context.Context`, repeated form keys, `formPost`, `apiKeyAuthentication`, and custom redaction.
 
 ### Alternative F: `getAlbumList2` + `getAlbum` Fan-Out or `getArtists` as Full-Library Defaults
 
@@ -420,7 +427,7 @@ Results from every route pass through the same AND-combined local predicates (ex
 4. **Indeterminate write outcomes:** Non-retryable writes failing on timeout, reset, or HTTP `502`/`504` may have succeeded upstream. *Mitigation:* return `ErrIndeterminateWrite` directing live-state inspection (§5).
 5. **Non-`formPost` `GET` URL ceiling:** Without `formPost`, the `2048`-byte URL cap fits roughly 38–50 UUID `track_ids` (or ~85–90 removal indices) per call. *Mitigation:* fail fast with `ErrURLTooLong` and batch-splitting guidance (§1).
 6. **Non-loopback `http://` exposure:** Plaintext HTTP exposes `apiKey` directly and salted MD5 tokens to offline cracking; `stderr` warnings may not surface in `stdio` harnesses. *Mitigation:* emit `slog.Warn` and expect HTTPS or VPN transport.
-7. **Process-lifetime capability cache:** Cached `formPost`, `indexBasedQueue`, and `apiKeyAuthentication` flags persist until process restart. *Mitigation:* restart after upgrading or reconfiguring the upstream server.
+7. **Process-lifetime capability cache:** Cached `formPost`, `indexBasedQueue`, `apiKeyAuthentication`, `topSongsByArtistId`, and `sonicSimilarity` flags persist until process restart. *Mitigation:* restart after upgrading or reconfiguring the upstream server.
 8. **Legacy play-queue limits:** Without `indexBasedQueue`, `savePlayQueue` collapses duplicate-track `current_index` to first occurrence, and servers rejecting empty saves fail `delete_play_queue` with Error `10`. *Mitigation:* enable `indexBasedQueue` or inspect `fallback_note` and Error `10` messages (§3).
 9. **`list_tracks(artist_id)` album-artist scope:** `getArtist+getAlbum` omits guest and compilation appearances. *Mitigation:* use `list_tracks(query="<artist name>")` to include track-only appearances.
 10. **Pure-Go `stdout` isolation (`CGO_ENABLED=0`):** Enabling CGO allows C writes to fd `1` to bypass `os.Stdout` redirection and corrupt JSON-RPC framing. *Mitigation:* keep `CGO_ENABLED=0` in Nix and Go builds.
@@ -428,6 +435,7 @@ Results from every route pass through the same AND-combined local predicates (ex
 12. **`search3(query="")` server dependence:** Empty-query `search3` is a convention (supported by Navidrome and Gonic; checked by `live_conformance_test.go`); rejecting servers fail default `list_tracks`/`list_artists` with Error `10`, and silent-empty servers return zero items. *Mitigation:* check `get_scan_status` or pass narrower filters.
 13. **Missing `AlbumID3.userRating` indistinguishability:** Unlike missing `played` (detectable via `play_count > 0`), absent album ratings look identical to unrated libraries, so `list_albums` cannot warn. *Mitigation:* use `starred=true`, `list_tracks`, or `get_album`.
 14. **HTTP/1.1 connection contention:** Four concurrent scans can occupy all `MaxConnsPerHost = 4` sockets on HTTP/1.1 servers, delaying `get_*` calls until a page finishes (HTTP/2 multiplexes). *Mitigation:* rely on page-level interleaving and deadlines; add a dedicated scan cap only if starvation occurs.
+15. **External metadata & sonic provider dependence:** `get_similar_tracks`, `get_artist_info`, and `get_top_tracks` rely on upstream external metadata providers (e.g., Last.fm or ListenBrainz); `get_sonic_similar_tracks` and `get_sonic_path` require `sonicSimilarity` v1 and analyzed audio tracks. *Mitigation:* normalize omitted HTTP `200` payloads to empty slices/strings with actionable `warnings`, and fail fast with `ErrSonicSimilarityUnsupported` when `sonicSimilarity` v1 is absent.
 
 --------------------------------------------------------------------------------
 
