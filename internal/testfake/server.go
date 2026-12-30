@@ -152,6 +152,24 @@ type ScrobbleRecord struct {
 	Time       *int64
 }
 
+// ArtistInfo configures getArtistInfo2 responses in the fake server.
+type ArtistInfo struct {
+	Biography         string
+	MusicBrainzID     string
+	LastFMURL         string
+	SmallImageURL     string
+	MediumImageURL    string
+	LargeImageURL     string
+	SimilarArtistIDs  []string
+	NotPresentSimilar []Artist
+}
+
+// SonicMatch configures getSonicSimilarTracks and findSonicPath entries in the fake server.
+type SonicMatch struct {
+	TrackID    string
+	Similarity float64
+}
+
 // Options configures auth, extensions, quirks, faults, and initial state for a fake server.
 type Options struct {
 	Username string
@@ -161,6 +179,9 @@ type Options struct {
 	FormPost                      bool
 	IndexBasedQueue               bool
 	APIKeyAuthentication          bool
+	TopSongsByArtistID            bool
+	SonicSimilarity               bool
+	OmitEmptyDiscoveryPayloads    bool
 	GonicEmptyTimestamps          bool
 	OmitAlbumPlayed               bool
 	ClampPageSize                 int
@@ -179,14 +200,19 @@ type Options struct {
 	OversizedEndpoint  string
 	OversizedBytes     int
 
-	Folders    []Folder
-	Genres     []Genre
-	Artists    []Artist
-	Albums     []Album
-	Songs      []Song
-	Playlists  []Playlist
-	PlayQueue  *PlayQueue
-	ScanStatus ScanStatus
+	Folders      []Folder
+	Genres       []Genre
+	Artists      []Artist
+	Albums       []Album
+	Songs        []Song
+	Playlists    []Playlist
+	PlayQueue    *PlayQueue
+	ScanStatus   ScanStatus
+	ArtistInfos  map[string]ArtistInfo
+	SimilarSongs map[string][]string
+	TopSongs     map[string][]string
+	SonicSimilar map[string][]SonicMatch
+	SonicPaths   map[string][]SonicMatch
 }
 
 // Server wraps an httptest.Server with mutable OpenSubsonic state.
@@ -467,6 +493,12 @@ func (s *Server) handleProbe(w http.ResponseWriter) {
 	if s.opts.APIKeyAuthentication {
 		exts = append(exts, Extension{Name: "apiKeyAuthentication", Versions: []int{1}})
 	}
+	if s.opts.TopSongsByArtistID {
+		exts = append(exts, Extension{Name: "topSongsByArtistId", Versions: []int{1}})
+	}
+	if s.opts.SonicSimilarity {
+		exts = append(exts, Extension{Name: "sonicSimilarity", Versions: []int{1}})
+	}
 
 	s.writeOK(w, map[string]any{
 		"openSubsonicExtensions": exts,
@@ -559,6 +591,18 @@ func (s *Server) dispatch(w http.ResponseWriter, endpoint string, p url.Values) 
 		s.handleRandomSongs(w, p)
 	case "getSongsByGenre":
 		s.handleSongsByGenre(w, p)
+	case "getSimilarSongs":
+		s.handleSimilarSongs(w, p, false)
+	case "getSimilarSongs2":
+		s.handleSimilarSongs(w, p, true)
+	case "getArtistInfo2":
+		s.handleArtistInfo2(w, p)
+	case "getTopSongs":
+		s.handleTopSongs(w, p)
+	case "getSonicSimilarTracks":
+		s.handleSonicSimilarTracks(w, p)
+	case "findSonicPath":
+		s.handleFindSonicPath(w, p)
 	case "getStarred2":
 		s.handleStarred2(w, p)
 	case "search3":
@@ -711,6 +755,174 @@ func (s *Server) handleSongsByGenre(w http.ResponseWriter, p url.Values) {
 		}
 	}
 	s.writeOK(w, map[string]any{"songsByGenre": map[string]any{"song": mapPage(filtered, offset, count, s.songJSON)}})
+}
+
+func (s *Server) handleSimilarSongs(w http.ResponseWriter, p url.Values, id3 bool) {
+	id := p.Get("id")
+	count := intParamOr(p, "count", 50)
+	isArtist := findBy(s.artists, func(x Artist) bool { return x.ID == id }) != nil
+	isAlbum := findBy(s.albums, func(x Album) bool { return x.ID == id }) != nil
+	isSong := findBy(s.songs, func(x Song) bool { return x.ID == id }) != nil
+
+	if id3 {
+		if !isArtist {
+			if isAlbum || isSong {
+				s.writeError(w, 10, "please provide an artist id parameter")
+				return
+			}
+			s.writeError(w, 70, "artist not found")
+			return
+		}
+	} else if !isArtist && !isAlbum && !isSong {
+		s.writeError(w, 70, "seed not found")
+		return
+	}
+
+	songs := s.songsByIDs(s.opts.SimilarSongs[id], count)
+	if len(songs) == 0 && s.opts.OmitEmptyDiscoveryPayloads {
+		s.writeOK(w, map[string]any{})
+		return
+	}
+	key := "similarSongs"
+	if id3 {
+		key = "similarSongs2"
+	}
+	s.writeOK(w, map[string]any{key: map[string]any{"song": songs}})
+}
+
+func (s *Server) handleArtistInfo2(w http.ResponseWriter, p url.Values) {
+	id := p.Get("id")
+	if findBy(s.artists, func(x Artist) bool { return x.ID == id }) == nil {
+		s.writeError(w, 70, "artist not found")
+		return
+	}
+	count := intParamOr(p, "count", 20)
+	includeNotPresent := p.Get("includeNotPresent") == "true"
+
+	info, ok := s.opts.ArtistInfos[id]
+	if !ok && s.opts.OmitEmptyDiscoveryPayloads {
+		s.writeOK(w, map[string]any{})
+		return
+	}
+	similar := make([]map[string]any, 0, len(info.SimilarArtistIDs)+len(info.NotPresentSimilar))
+	for _, simID := range info.SimilarArtistIDs {
+		if ar := findBy(s.artists, func(x Artist) bool { return x.ID == simID }); ar != nil {
+			similar = append(similar, s.artistJSON(*ar))
+		}
+	}
+	if includeNotPresent {
+		for _, ar := range info.NotPresentSimilar {
+			similar = append(similar, s.artistJSON(ar))
+		}
+	}
+	if count <= 0 {
+		similar = similar[:0]
+	} else if count < len(similar) {
+		similar = similar[:count]
+	}
+	s.writeOK(w, map[string]any{"artistInfo2": map[string]any{
+		"biography":      info.Biography,
+		"musicBrainzId":  info.MusicBrainzID,
+		"lastFmUrl":      info.LastFMURL,
+		"smallImageUrl":  info.SmallImageURL,
+		"mediumImageUrl": info.MediumImageURL,
+		"largeImageUrl":  info.LargeImageURL,
+		"similarArtist":  similar,
+	}})
+}
+
+func (s *Server) handleTopSongs(w http.ResponseWriter, p url.Values) {
+	count := intParamOr(p, "count", 50)
+	var key string
+	if id := p.Get("id"); s.opts.TopSongsByArtistID && id != "" {
+		if findBy(s.artists, func(x Artist) bool { return x.ID == id }) == nil {
+			s.writeError(w, 70, "artist not found")
+			return
+		}
+		key = id
+	} else {
+		artist := p.Get("artist")
+		if artist == "" {
+			s.writeError(w, 10, "missing required artist parameter")
+			return
+		}
+		key = artist
+	}
+	songs := s.songsByIDs(s.opts.TopSongs[key], count)
+	if len(songs) == 0 && s.opts.OmitEmptyDiscoveryPayloads {
+		s.writeOK(w, map[string]any{})
+		return
+	}
+	s.writeOK(w, map[string]any{"topSongs": map[string]any{"song": songs}})
+}
+
+func (s *Server) handleSonicSimilarTracks(w http.ResponseWriter, p url.Values) {
+	if !s.opts.SonicSimilarity {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	id := p.Get("id")
+	if findBy(s.songs, func(x Song) bool { return x.ID == id }) == nil {
+		s.writeError(w, 70, "song not found")
+		return
+	}
+	count := intParamOr(p, "count", 10)
+	matches := s.sonicMatchesJSON(s.opts.SonicSimilar[id], count)
+	if len(matches) == 0 && s.opts.OmitEmptyDiscoveryPayloads {
+		s.writeOK(w, map[string]any{})
+		return
+	}
+	s.writeOK(w, map[string]any{"sonicMatch": matches})
+}
+
+func (s *Server) handleFindSonicPath(w http.ResponseWriter, p url.Values) {
+	if !s.opts.SonicSimilarity {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	startID := p.Get("startSongId")
+	endID := p.Get("endSongId")
+	if findBy(s.songs, func(x Song) bool { return x.ID == startID }) == nil ||
+		findBy(s.songs, func(x Song) bool { return x.ID == endID }) == nil {
+		s.writeError(w, 70, "song not found")
+		return
+	}
+	count := intParamOr(p, "count", 25)
+	matches := s.sonicMatchesJSON(s.opts.SonicPaths[startID+"->"+endID], count)
+	if len(matches) == 0 && s.opts.OmitEmptyDiscoveryPayloads {
+		s.writeOK(w, map[string]any{})
+		return
+	}
+	s.writeOK(w, map[string]any{"sonicMatch": matches})
+}
+
+func (s *Server) songsByIDs(ids []string, count int) []map[string]any {
+	out := make([]map[string]any, 0, len(ids))
+	for _, id := range ids {
+		if count >= 0 && len(out) >= count {
+			break
+		}
+		if sg := findBy(s.songs, func(x Song) bool { return x.ID == id }); sg != nil {
+			out = append(out, s.songJSON(*sg))
+		}
+	}
+	return out
+}
+
+func (s *Server) sonicMatchesJSON(matches []SonicMatch, count int) []map[string]any {
+	out := make([]map[string]any, 0, len(matches))
+	for _, m := range matches {
+		if count >= 0 && len(out) >= count {
+			break
+		}
+		if sg := findBy(s.songs, func(x Song) bool { return x.ID == m.TrackID }); sg != nil {
+			out = append(out, map[string]any{
+				"entry":      s.songJSON(*sg),
+				"similarity": m.Similarity,
+			})
+		}
+	}
+	return out
 }
 
 func (s *Server) handleStarred2(w http.ResponseWriter, p url.Values) {
