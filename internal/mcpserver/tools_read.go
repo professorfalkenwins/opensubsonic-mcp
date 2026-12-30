@@ -137,42 +137,60 @@ func (s *Server) registerReadTools() {
 	mcp.AddTool[getTrackInput, any](s.mcp, &mcp.Tool{
 		Name:        "get_track",
 		Description: "Returns a single track with selectable fields (full default).",
+		InputSchema: schemaFor[getTrackInput](withFieldsSchema("fields", "track", TrackFullFields, TrackFullFields, "id")),
 		Annotations: ro,
 	}, s.handleGetTrack)
 
 	mcp.AddTool[listTracksInput, any](s.mcp, &mcp.Tool{
 		Name:        "list_tracks",
 		Description: "Queries tracks using compound filters, bounded sorting, selectable fields, and pagination.",
+		InputSchema: schemaFor[listTracksInput](
+			withFieldsSchema("fields", "track", TrackSlimFields, TrackFullFields, "id"),
+			withStringEnum("sort_by", trackSortValues),
+			withStringEnum("played_state", playedStateValues),
+		),
 		Annotations: ro,
 	}, s.handleListTracks)
 
 	mcp.AddTool[getAlbumInput, any](s.mcp, &mcp.Tool{
 		Name:        "get_album",
 		Description: "Returns a full album header and its tracks with selectable track_fields (slim default).",
+		InputSchema: schemaFor[getAlbumInput](withFieldsSchema("track_fields", "track", TrackSlimFields, TrackFullFields, "id")),
 		Annotations: ro,
 	}, s.handleGetAlbum)
 
 	mcp.AddTool[listAlbumsInput, any](s.mcp, &mcp.Tool{
 		Name:        "list_albums",
 		Description: "Queries albums using compound filters, bounded sorting, selectable fields, and pagination.",
+		InputSchema: schemaFor[listAlbumsInput](
+			withFieldsSchema("fields", "album", AlbumSlimFields, AlbumFullFields, "id"),
+			withStringEnum("sort_by", albumSortValues),
+			withStringEnum("played_state", playedStateValues),
+		),
 		Annotations: ro,
 	}, s.handleListAlbums)
 
 	mcp.AddTool[getArtistInput, any](s.mcp, &mcp.Tool{
 		Name:        "get_artist",
 		Description: "Returns full artist details and albums with selectable album_fields (slim default).",
+		InputSchema: schemaFor[getArtistInput](withFieldsSchema("album_fields", "album", AlbumSlimFields, AlbumFullFields, "id")),
 		Annotations: ro,
 	}, s.handleGetArtist)
 
 	mcp.AddTool[listArtistsInput, any](s.mcp, &mcp.Tool{
 		Name:        "list_artists",
 		Description: "Queries ID3 artists (including compilation/track artists) with selectable fields and pagination.",
+		InputSchema: schemaFor[listArtistsInput](
+			withFieldsSchema("fields", "artist", ArtistSlimFields, ArtistFullFields, "id"),
+			withStringEnum("sort_by", artistSortValues),
+		),
 		Annotations: ro,
 	}, s.handleListArtists)
 
 	mcp.AddTool[getPlaylistInput, any](s.mcp, &mcp.Tool{
 		Name:        "get_playlist",
 		Description: "Returns full playlist metadata (including readonly) and paginated tracks with 0-based global index.",
+		InputSchema: schemaFor[getPlaylistInput](withFieldsSchema("track_fields", "track", TrackSlimFields, TrackFullFields, "id and index")),
 		Annotations: ro,
 	}, s.handleGetPlaylist)
 
@@ -185,6 +203,7 @@ func (s *Server) registerReadTools() {
 	mcp.AddTool[getPlayQueueInput, any](s.mcp, &mcp.Tool{
 		Name:        "get_play_queue",
 		Description: "Returns the saved cross-device play queue header and paginated tracks with 0-based global index.",
+		InputSchema: schemaFor[getPlayQueueInput](withFieldsSchema("track_fields", "track", TrackSlimFields, TrackFullFields, "id and index")),
 		Annotations: ro,
 	}, s.handleGetPlayQueue)
 
