@@ -80,12 +80,12 @@ It connects an AI agent harness (such as Claude Code, Antigravity, or Cursor) to
 
 ### 1. Component Layout & Data Flow
 
-`opensubsonic-mcp` is a single static pure-Go (`Go 1.27`, `CGO_ENABLED=0`) binary split into one command package and three internal packages (plus a stateful test fake). Its sole direct external runtime dependency is `github.com/modelcontextprotocol/go-sdk` (`v1.9.1`); everything else uses the Go standard library.
+`opensubsonic-mcp` is a single static pure-Go (`Go 1.27`, `CGO_ENABLED=0`) binary split into one command package and three internal packages (plus a stateful test fake). Its direct external runtime dependencies are `github.com/modelcontextprotocol/go-sdk` (`v1.9.1`) and its schema package `github.com/google/jsonschema-go` (`v0.4.3`); everything else uses the Go standard library.
 
 *   **`cmd/opensubsonic-mcp`:** [`main.go`](../../cmd/opensubsonic-mcp/main.go), [`main_test.go`](../../cmd/opensubsonic-mcp/main_test.go)
 *   **`internal/config`:** [`config.go`](../../internal/config/config.go), [`config_test.go`](../../internal/config/config_test.go)
 *   **`internal/subsonic`:** [`client.go`](../../internal/subsonic/client.go), [`endpoints.go`](../../internal/subsonic/endpoints.go), [`types.go`](../../internal/subsonic/types.go), [`timestamp.go`](../../internal/subsonic/timestamp.go), [`client_test.go`](../../internal/subsonic/client_test.go), [`timestamp_test.go`](../../internal/subsonic/timestamp_test.go), [`live_conformance_test.go`](../../internal/subsonic/live_conformance_test.go)
-*   **`internal/mcpserver`:** [`server.go`](../../internal/mcpserver/server.go), [`domain.go`](../../internal/mcpserver/domain.go), [`projection.go`](../../internal/mcpserver/projection.go), [`query.go`](../../internal/mcpserver/query.go), [`topk.go`](../../internal/mcpserver/topk.go), [`tools_read.go`](../../internal/mcpserver/tools_read.go), [`tools_write.go`](../../internal/mcpserver/tools_write.go), [`server_test.go`](../../internal/mcpserver/server_test.go), [`projection_test.go`](../../internal/mcpserver/projection_test.go), [`query_test.go`](../../internal/mcpserver/query_test.go)
+*   **`internal/mcpserver`:** [`server.go`](../../internal/mcpserver/server.go), [`domain.go`](../../internal/mcpserver/domain.go), [`projection.go`](../../internal/mcpserver/projection.go), [`schema.go`](../../internal/mcpserver/schema.go), [`query.go`](../../internal/mcpserver/query.go), [`topk.go`](../../internal/mcpserver/topk.go), [`tools_read.go`](../../internal/mcpserver/tools_read.go), [`tools_write.go`](../../internal/mcpserver/tools_write.go), [`server_test.go`](../../internal/mcpserver/server_test.go), [`projection_test.go`](../../internal/mcpserver/projection_test.go), [`query_test.go`](../../internal/mcpserver/query_test.go)
 *   **`internal/testfake`:** [`server.go`](../../internal/testfake/server.go)
 
 #### `cmd/opensubsonic-mcp`
@@ -188,7 +188,7 @@ All tool names, inputs, `fields` enums, and outputs use one `snake_case` ID3 voc
 | `PlayQueue` | Full header always: `current_index, current_track_id, position_ms, username, changed` (+ paginated `tracks` in `get_play_queue`) | — | none |
 
 *   **Helper schemas (no `fields` selector):** `ServerInfo` (`type, server_version, subsonic_version, open_subsonic, extensions` with `{name, versions}` elements), `ScanStatus` (`scanning, count`), `MusicFolder` (`id, name`; `id` normalizes wire string or integer IDs via `StringID` in `internal/subsonic/timestamp.go` to `string`), and `Genre` (`name, track_count, album_count` — no `id`). `list_music_folders`, `list_genres`, and `list_playlists` take no `fields`.
-*   **Projection rules:** `id` is always included on selectable entities (`index` on `get_playlist` and `get_play_queue` tracks). Empty arrays (`[]`) and unknown field names fail fast; duplicate names deduplicate silently, preserving first-seen order.
+*   **Projection rules:** `id` is always included on selectable entities (`index` on `get_playlist` and `get_play_queue` tracks). The `fields`, `track_fields`, and `album_fields` JSON schemas expose alphabetically sorted `items.enum`, set `minItems: 1` (leaving `uniqueItems` unset so duplicate names deduplicate silently preserving first-seen order, and preserving `type: ["null", "array"]` so omitted/`null` values use defaults), and describe default vs. additional fields in domain order (noting `id`, and `index` on `get_playlist`/`get_play_queue`, are always included). Empty arrays (`[]`) and unknown field names return `IsError: true` listing valid field names (`go-sdk` upfront schema validation at the MCP boundary, and `unknown field "<name>" (valid fields: <sorted>)` in `ResolveFields` as the Go-level fallback).
 *   **Top-level response shapes:** `get_track` returns a flat projected `Track`; `get_album` and `get_artist` return a flat full parent header (`Default` + `Additional` fields) plus an unpaginated `tracks` or `albums` array; `get_playlist` and `get_play_queue` return a flat full parent header plus a nested `tracks` pagination envelope.
 
 ### 3. Complete v1 MCP Tool Catalog & Permission Annotations
@@ -198,6 +198,7 @@ Every tool sets all four `ToolAnnotations` explicitly (`ReadOnlyHint` = `RO`, `D
 *   **`Destr = true` rationale:** `start_scan` triggers server-wide re-indexing load, and `set_scrobble` irreversibly mutates play history. `update_playlist_metadata` and `remove_rating` carry `Destr = false` as reversible updates (note `comment: ""` clears comment text and `public: true` widens visibility on multi-user servers).
 *   **`Open = true` rationale:** `set_scrobble` is the sole `Open = true` tool because servers may forward scrobbles to external services (Last.fm, ListenBrainz).
 *   **`--read-only` enforcement:** Omits all 13 write tools (including `start_scan`) from registration so `tools/list` hides them and `go-sdk` rejects calls to them as unknown tools.
+*   **Closed-set parameter enums:** Tool JSON schemas enforce `enum` constraints on `sort_by`, `played_state`, `target_type`, and `mode` (omitting `""` on optional `sort_by` and `played_state`, so omitted keys are valid while explicit `""` is rejected upfront with `IsError: true`).
 
 **Shared tool guardrails:**
 
@@ -295,7 +296,7 @@ Results from every route pass through the same AND-combined local predicates (ex
 *   **Genres & years:** `genres` matches case-insensitively with OR. `min_year`/`max_year` matches `year != 0 && year >= min_year && year <= max_year` (excluding `year == null` when either bound is set).
 *   **Local `query`:** On non-`search3` routes, `query` (whitespace-only treated as empty) matches every whitespace-separated token case-insensitively as a substring across primary text fields (`Track`: `title`, `artist`, `album`, `display_artist`; `Album`: `name`, `artist`, `display_artist`; `Artist`: `name`, `sort_name`).
 *   **Per-tool scope:** `list_tracks` accepts all filters; `list_albums` accepts all except `album_id`; `list_artists` accepts `query`, `starred`, `min_rating`, `min_rating_or_starred`, and `music_folder_id`.
-*   **Validation:** Reject `min_rating`/`min_rating_or_starred` outside `1..5`, `min_play_count < 0`, empty/whitespace `genres` elements, `played_after > played_before` (comparing parsed start instants — `day 00:00:00Z` for `YYYY-MM-DD`, allowing same-day `YYYY-MM-DD` bounds), negative years, `min_year > max_year`, `limit <= 0`, and `offset < 0`.
+*   **Validation:** Reject `min_rating`/`min_rating_or_starred` outside `1..5`, `min_play_count < 0`, empty/whitespace `genres` elements, `played_after > played_before` (comparing parsed start instants — `day 00:00:00Z` for `YYYY-MM-DD`, allowing same-day `YYYY-MM-DD` bounds), negative years, `min_year > max_year`, `limit <= 0`, and `offset < 0`. JSON schemas enforce `enum` on `played_state` (and `sort_by`, §4.4), excluding `""`; `QueryEngine` keeps matching Go-level validation and lists valid `sort_by` values in its `unknown sort_by` fallback error.
 
 #### 4.3 Pagination Envelope & Missing-`played` Warnings
 
