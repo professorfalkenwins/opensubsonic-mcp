@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -1298,4 +1299,332 @@ func collectIDs(items []any) []string {
 		out = append(out, raw.(map[string]any)["id"].(string))
 	}
 	return out
+}
+
+func TestToolInputSchemas(t *testing.T) {
+	fake := testfake.New(sampleFakeOpts())
+	defer fake.Close()
+
+	sess, _ := startSession(t, fake.URL(), nil, nil, nil)
+	res, err := sess.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	if reqs := fake.Requests(); len(reqs) != 0 {
+		t.Fatalf("ListTools made %d upstream calls, want 0", len(reqs))
+	}
+
+	byName := make(map[string]*mcp.Tool, len(res.Tools))
+	for _, tool := range res.Tools {
+		byName[tool.Name] = tool
+	}
+
+	sortedStrings := func(in []string) []string {
+		out := slices.Clone(in)
+		slices.Sort(out)
+		return out
+	}
+	toStringSlice := func(t *testing.T, raw any, label string) []string {
+		t.Helper()
+		arr, ok := raw.([]any)
+		if !ok {
+			t.Fatalf("%s: expected []any, got %T (%#v)", label, raw, raw)
+		}
+		out := make([]string, len(arr))
+		for i, v := range arr {
+			s, ok := v.(string)
+			if !ok {
+				t.Fatalf("%s[%d]: expected string, got %T (%#v)", label, i, v, v)
+			}
+			out[i] = s
+		}
+		return out
+	}
+	getProp := func(t *testing.T, toolName, propName string) map[string]any {
+		t.Helper()
+		tool, ok := byName[toolName]
+		if !ok {
+			t.Fatalf("missing tool %q", toolName)
+		}
+		schema, ok := tool.InputSchema.(map[string]any)
+		if !ok {
+			t.Fatalf("tool %q InputSchema type = %T, want map[string]any", toolName, tool.InputSchema)
+		}
+		props, ok := schema["properties"].(map[string]any)
+		if !ok {
+			t.Fatalf("tool %q missing properties", toolName)
+		}
+		prop, ok := props[propName].(map[string]any)
+		if !ok {
+			t.Fatalf("tool %q missing property %q", toolName, propName)
+		}
+		return prop
+	}
+
+	trackSorted := sortedStrings(mcpserver.TrackFullFields)
+	albumSorted := sortedStrings(mcpserver.AlbumFullFields)
+	artistSorted := sortedStrings(mcpserver.ArtistFullFields)
+
+	trackAdditional := "album_id, artist_id, track_number, disc_number, starred_at, created, bpm, comment, sort_name, music_brainz_id, display_artist, bit_rate, suffix"
+	trackDefault := strings.Join(mcpserver.TrackSlimFields, ", ")
+	albumAdditional := "artist_id, starred_at, created, music_brainz_id, display_artist, is_compilation"
+	albumDefault := strings.Join(mcpserver.AlbumSlimFields, ", ")
+	artistAdditional := "starred_at, sort_name, music_brainz_id, roles"
+	artistDefault := strings.Join(mcpserver.ArtistSlimFields, ", ")
+
+	fieldCases := []struct {
+		tool     string
+		prop     string
+		wantEnum []string
+		wantDesc string
+	}{
+		{
+			tool:     "get_track",
+			prop:     "fields",
+			wantEnum: trackSorted,
+			wantDesc: "Selectable track fields (id always included; omit for full default): " + strings.Join(mcpserver.TrackFullFields, ", ") + ".",
+		},
+		{
+			tool:     "list_tracks",
+			prop:     "fields",
+			wantEnum: trackSorted,
+			wantDesc: "Selectable track fields (id always included; omit for slim default). Default: " + trackDefault + ". Additional: " + trackAdditional + ".",
+		},
+		{
+			tool:     "get_album",
+			prop:     "track_fields",
+			wantEnum: trackSorted,
+			wantDesc: "Selectable track fields (id always included; omit for slim default). Default: " + trackDefault + ". Additional: " + trackAdditional + ".",
+		},
+		{
+			tool:     "list_albums",
+			prop:     "fields",
+			wantEnum: albumSorted,
+			wantDesc: "Selectable album fields (id always included; omit for slim default). Default: " + albumDefault + ". Additional: " + albumAdditional + ".",
+		},
+		{
+			tool:     "get_artist",
+			prop:     "album_fields",
+			wantEnum: albumSorted,
+			wantDesc: "Selectable album fields (id always included; omit for slim default). Default: " + albumDefault + ". Additional: " + albumAdditional + ".",
+		},
+		{
+			tool:     "list_artists",
+			prop:     "fields",
+			wantEnum: artistSorted,
+			wantDesc: "Selectable artist fields (id always included; omit for slim default). Default: " + artistDefault + ". Additional: " + artistAdditional + ".",
+		},
+		{
+			tool:     "get_playlist",
+			prop:     "track_fields",
+			wantEnum: trackSorted,
+			wantDesc: "Selectable track fields (id and index always included; omit for slim default). Default: " + trackDefault + ". Additional: " + trackAdditional + ".",
+		},
+		{
+			tool:     "get_play_queue",
+			prop:     "track_fields",
+			wantEnum: trackSorted,
+			wantDesc: "Selectable track fields (id and index always included; omit for slim default). Default: " + trackDefault + ". Additional: " + trackAdditional + ".",
+		},
+	}
+
+	for _, tc := range fieldCases {
+		t.Run(tc.tool+"."+tc.prop, func(t *testing.T) {
+			prop := getProp(t, tc.tool, tc.prop)
+			if got := prop["minItems"]; got != float64(1) {
+				t.Fatalf("minItems = %#v, want 1", got)
+			}
+			if u, exists := prop["uniqueItems"]; exists && u != false {
+				t.Fatalf("uniqueItems must be absent or false, got %#v", u)
+			}
+			if types := toStringSlice(t, prop["type"], "type"); !slices.Equal(types, []string{"null", "array"}) {
+				t.Fatalf("type = %v, want [null array]", types)
+			}
+			items, ok := prop["items"].(map[string]any)
+			if !ok {
+				t.Fatalf("items missing or wrong type: %#v", prop["items"])
+			}
+			if gotEnum := toStringSlice(t, items["enum"], "items.enum"); !slices.Equal(gotEnum, tc.wantEnum) {
+				t.Fatalf("items.enum = %v, want %v", gotEnum, tc.wantEnum)
+			}
+			if gotDesc := prop["description"]; gotDesc != tc.wantDesc {
+				t.Fatalf("description =\n  got:  %q\n  want: %q", gotDesc, tc.wantDesc)
+			}
+		})
+	}
+
+	enumCases := []struct {
+		tool     string
+		prop     string
+		wantEnum []string
+	}{
+		{
+			tool:     "list_tracks",
+			prop:     "sort_by",
+			wantEnum: []string{"played_asc", "played_desc", "play_count_asc", "play_count_desc", "rating_desc", "rating_asc", "starred_at_desc", "year_desc", "year_asc", "title_asc", "random"},
+		},
+		{
+			tool:     "list_albums",
+			prop:     "sort_by",
+			wantEnum: []string{"played_asc", "played_desc", "play_count_asc", "play_count_desc", "rating_desc", "rating_asc", "starred_at_desc", "year_desc", "year_asc", "name_asc", "random"},
+		},
+		{
+			tool:     "list_artists",
+			prop:     "sort_by",
+			wantEnum: []string{"name_asc", "album_count_desc", "rating_desc", "starred_at_desc", "random"},
+		},
+		{
+			tool:     "list_tracks",
+			prop:     "played_state",
+			wantEnum: []string{"any", "played", "unplayed"},
+		},
+		{
+			tool:     "list_albums",
+			prop:     "played_state",
+			wantEnum: []string{"any", "played", "unplayed"},
+		},
+		{
+			tool:     "set_rating",
+			prop:     "target_type",
+			wantEnum: []string{"track", "album", "artist"},
+		},
+		{
+			tool:     "remove_rating",
+			prop:     "target_type",
+			wantEnum: []string{"track", "album", "artist"},
+		},
+		{
+			tool:     "set_scrobble",
+			prop:     "mode",
+			wantEnum: []string{"now_playing", "played"},
+		},
+	}
+
+	for _, tc := range enumCases {
+		t.Run(tc.tool+"."+tc.prop, func(t *testing.T) {
+			prop := getProp(t, tc.tool, tc.prop)
+			if gotEnum := toStringSlice(t, prop["enum"], "enum"); !slices.Equal(gotEnum, tc.wantEnum) {
+				t.Fatalf("enum = %v, want %v", gotEnum, tc.wantEnum)
+			}
+		})
+	}
+}
+
+func TestSchemaValidationRuntimeBehavior(t *testing.T) {
+	fake := testfake.New(sampleFakeOpts())
+	defer fake.Close()
+
+	sess, _ := startSession(t, fake.URL(), nil, nil, nil)
+	ctx := context.Background()
+
+	callToolErr := func(t *testing.T, name string, args map[string]any) string {
+		t.Helper()
+		fake.ResetRequests()
+		res, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+		if err != nil {
+			t.Fatalf("CallTool(%q) returned protocol error, want CallToolResult{IsError: true}: %v", name, err)
+		}
+		if !res.IsError {
+			t.Fatalf("CallTool(%q) expected IsError=true, got success: %s", name, resultText(res))
+		}
+		if reqs := fake.Requests(); len(reqs) != 0 {
+			t.Fatalf("CallTool(%q) made %d upstream requests on schema rejection, want 0", name, len(reqs))
+		}
+		return resultText(res)
+	}
+
+	// Unknown field "user_rating" and empty [] rejected upfront on all 8 tools with valid enum names.
+	fieldTools := []struct {
+		name      string
+		prop      string
+		baseArgs  map[string]any
+		wantValid string
+	}{
+		{"get_track", "fields", map[string]any{"track_id": "t-1"}, "rating"},
+		{"list_tracks", "fields", map[string]any{}, "rating"},
+		{"get_album", "track_fields", map[string]any{"album_id": "al-1"}, "rating"},
+		{"list_albums", "fields", map[string]any{}, "track_count"},
+		{"get_artist", "album_fields", map[string]any{"artist_id": "ar-1"}, "track_count"},
+		{"list_artists", "fields", map[string]any{}, "album_count"},
+		{"get_playlist", "track_fields", map[string]any{"playlist_id": "pl-1"}, "rating"},
+		{"get_play_queue", "track_fields", map[string]any{}, "rating"},
+	}
+
+	for _, tc := range fieldTools {
+		t.Run(tc.name+" unknown field", func(t *testing.T) {
+			args := maps.Clone(tc.baseArgs)
+			args[tc.prop] = []string{"user_rating"}
+			msg := callToolErr(t, tc.name, args)
+			if !strings.Contains(msg, "user_rating") || !strings.Contains(msg, tc.wantValid) {
+				t.Fatalf("error = %q, want mention of user_rating and %q", msg, tc.wantValid)
+			}
+		})
+		t.Run(tc.name+" empty fields", func(t *testing.T) {
+			args := maps.Clone(tc.baseArgs)
+			args[tc.prop] = []string{}
+			callToolErr(t, tc.name, args)
+		})
+	}
+
+	// Null and omitted fields succeed with defaults.
+	t.Run("null and omitted fields use defaults", func(t *testing.T) {
+		omitted, _ := callJSON(t, ctx, sess, "get_track", map[string]any{"track_id": "t-1"})
+		nulled, _ := callJSON(t, ctx, sess, "get_track", map[string]any{"track_id": "t-1", "fields": nil})
+		if omitted["suffix"] != "flac" || nulled["suffix"] != "flac" {
+			t.Fatalf("expected full default track on omitted/null fields: omitted=%v nulled=%v", omitted, nulled)
+		}
+		listNull, _ := callJSON(t, ctx, sess, "list_tracks", map[string]any{"fields": nil, "limit": 1})
+		first := listNull["items"].([]any)[0].(map[string]any)
+		if _, hasSuffix := first["suffix"]; hasSuffix {
+			t.Fatalf("expected slim default on list_tracks fields=null: %v", first)
+		}
+	})
+
+	// Duplicate field names are accepted and silently deduplicated.
+	t.Run("duplicate fields accepted and deduplicated", func(t *testing.T) {
+		tr, _ := callJSON(t, ctx, sess, "get_track", map[string]any{"track_id": "t-1", "fields": []string{"title", "title"}})
+		if tr["id"] != "t-1" || tr["title"] != "One" || len(tr) != 2 {
+			t.Fatalf("expected deduplicated {id, title}, got %v", tr)
+		}
+	})
+
+	// Explicit "" rejected on optional enum params; omitting them succeeds.
+	t.Run("explicit empty string rejected on sort_by and played_state", func(t *testing.T) {
+		for _, tc := range []struct {
+			tool string
+			prop string
+		}{
+			{"list_tracks", "sort_by"},
+			{"list_tracks", "played_state"},
+			{"list_albums", "sort_by"},
+			{"list_albums", "played_state"},
+			{"list_artists", "sort_by"},
+		} {
+			msg := callToolErr(t, tc.tool, map[string]any{tc.prop: ""})
+			if !strings.Contains(msg, "enum") {
+				t.Fatalf("%s.%s=\"\" error = %q, want enum rejection", tc.tool, tc.prop, msg)
+			}
+		}
+		callJSON(t, ctx, sess, "list_tracks", map[string]any{})
+		callJSON(t, ctx, sess, "list_albums", map[string]any{})
+		callJSON(t, ctx, sess, "list_artists", map[string]any{})
+	})
+
+	// Invalid enum values on write tools rejected upfront listing allowed values.
+	t.Run("write tool enum rejections list allowed values", func(t *testing.T) {
+		for _, tc := range []struct {
+			tool string
+			args map[string]any
+			want string
+		}{
+			{"set_rating", map[string]any{"target_type": "podcast", "target_id": "t-1", "rating": 3}, "track"},
+			{"remove_rating", map[string]any{"target_type": "podcast", "target_id": "t-1"}, "album"},
+			{"set_scrobble", map[string]any{"track_id": "t-1", "mode": "invalid"}, "now_playing"},
+		} {
+			msg := callToolErr(t, tc.tool, tc.args)
+			if !strings.Contains(msg, tc.want) {
+				t.Fatalf("%s error = %q, want mention of %q", tc.tool, msg, tc.want)
+			}
+		}
+	})
 }

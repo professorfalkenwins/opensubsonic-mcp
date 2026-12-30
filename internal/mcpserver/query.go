@@ -144,7 +144,7 @@ func (e *QueryEngine) validate(p CommonFilterParams, allowedSort, defFields, all
 		return q, fmt.Errorf("offset + limit must be <= %d (got %d)", maxWindow, q.offset+q.limit)
 	}
 	if p.SortBy != "" && !slices.Contains(allowedSort, p.SortBy) {
-		return q, fmt.Errorf("unknown sort_by %q", p.SortBy)
+		return q, fmt.Errorf("unknown sort_by %q (valid values: %s)", p.SortBy, strings.Join(allowedSort, ", "))
 	}
 	q.isRandom = p.SortBy == "random"
 	q.isUnsorted = p.SortBy == ""

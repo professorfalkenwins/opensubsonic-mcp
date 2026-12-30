@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"fmt"
 	"slices"
+	"strings"
 )
 
 // TrackSlimFields is the default field set for list_tracks and nested track collections.
@@ -56,7 +57,9 @@ func ResolveFields(requested, defaultFields, allowlist []string) ([]string, erro
 	hasID := false
 	for _, f := range requested {
 		if !slices.Contains(allowlist, f) {
-			return nil, fmt.Errorf("unknown field %q", f)
+			valid := slices.Clone(allowlist)
+			slices.Sort(valid)
+			return nil, fmt.Errorf("unknown field %q (valid fields: %s)", f, strings.Join(valid, ", "))
 		}
 		if _, ok := seen[f]; ok {
 			continue

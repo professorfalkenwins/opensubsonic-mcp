@@ -424,6 +424,50 @@ func TestFiltersValidationAndWarnings(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("unknown sort_by lists valid values", func(t *testing.T) {
+		eng := &QueryEngine{Client: &fakeQueryClient{}, MaxPages: 5, ScanTimeout: 5 * time.Second}
+		for _, tc := range []struct {
+			name string
+			fn   func(CommonFilterParams) error
+			want string
+		}{
+			{
+				name: "tracks",
+				fn: func(p CommonFilterParams) error {
+					_, _, err := eng.ListTracks(context.Background(), p, nil)
+					return err
+				},
+				want: `unknown sort_by "bogus" (valid values: ` + strings.Join(trackSortValues, ", ") + `)`,
+			},
+			{
+				name: "albums",
+				fn: func(p CommonFilterParams) error {
+					_, _, err := eng.ListAlbums(context.Background(), p, nil)
+					return err
+				},
+				want: `unknown sort_by "bogus" (valid values: ` + strings.Join(albumSortValues, ", ") + `)`,
+			},
+			{
+				name: "artists",
+				fn: func(p CommonFilterParams) error {
+					_, _, err := eng.ListArtists(context.Background(), p, nil)
+					return err
+				},
+				want: `unknown sort_by "bogus" (valid values: ` + strings.Join(artistSortValues, ", ") + `)`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := tc.fn(CommonFilterParams{SortBy: "bogus"})
+				if err == nil {
+					t.Fatalf("expected error for unknown sort_by")
+				}
+				if err.Error() != tc.want {
+					t.Fatalf("error = %q, want %q", err.Error(), tc.want)
+				}
+			})
+		}
+	})
 }
 
 func TestPaginationCapsProgressAndRandom(t *testing.T) {

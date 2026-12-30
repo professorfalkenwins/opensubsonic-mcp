@@ -74,6 +74,7 @@ type setScrobbleInput struct {
 }
 
 func (s *Server) registerWriteTools() {
+	ratingTargetTypes := []string{"track", "album", "artist"}
 	mcp.AddTool[createPlaylistInput, any](s.mcp, &mcp.Tool{
 		Name:        "create_playlist",
 		Description: "Creates a new playlist without modifying existing playlists.",
@@ -119,12 +120,14 @@ func (s *Server) registerWriteTools() {
 	mcp.AddTool[setRatingInput, any](s.mcp, &mcp.Tool{
 		Name:        "set_rating",
 		Description: "Sets a user rating (1..5) on a track, album, or artist.",
+		InputSchema: schemaFor[setRatingInput](withStringEnum("target_type", ratingTargetTypes)),
 		Annotations: annotations(false, false, true, false),
 	}, s.handleSetRating)
 
 	mcp.AddTool[removeRatingInput, any](s.mcp, &mcp.Tool{
 		Name:        "remove_rating",
 		Description: "Clears the user rating on a track, album, or artist.",
+		InputSchema: schemaFor[removeRatingInput](withStringEnum("target_type", ratingTargetTypes)),
 		Annotations: annotations(false, false, true, false),
 	}, s.handleRemoveRating)
 
@@ -143,6 +146,7 @@ func (s *Server) registerWriteTools() {
 	mcp.AddTool[setScrobbleInput, any](s.mcp, &mcp.Tool{
 		Name:        "set_scrobble",
 		Description: "Submits a now_playing update or played scrobble for a track.",
+		InputSchema: schemaFor[setScrobbleInput](withStringEnum("mode", []string{"now_playing", "played"})),
 		Annotations: annotations(false, true, false, true),
 	}, s.handleSetScrobble)
 
