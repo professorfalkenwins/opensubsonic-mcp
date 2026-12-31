@@ -261,6 +261,7 @@ func TestToolsListZeroUpstreamCallsAndAnnotations(t *testing.T) {
 		"set_rating":               {false, false, true, false},
 		"remove_rating":            {false, false, true, false},
 		"add_to_play_queue":        {false, false, false, false},
+		"remove_play_queue_tracks": {false, true, false, false},
 		"set_play_queue":           {false, true, true, false},
 		"delete_play_queue":        {false, true, true, false},
 		"set_scrobble":             {false, true, false, true},
@@ -484,8 +485,8 @@ func TestCUJ4_OfflineStartupReadOnlyAndStartScanPermission(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ListTools: %v", err)
 		}
-		if len(res.Tools) != 32 {
-			t.Fatalf("got %d tools, want 32", len(res.Tools))
+		if len(res.Tools) != 33 {
+			t.Fatalf("got %d tools, want 33", len(res.Tools))
 		}
 	})
 
@@ -508,6 +509,7 @@ func TestCUJ4_OfflineStartupReadOnlyAndStartScanPermission(t *testing.T) {
 		}
 		callExpectError(t, context.Background(), sess, "create_playlist", map[string]any{"name": "nope"})
 		callExpectError(t, context.Background(), sess, "add_to_play_queue", map[string]any{"track_ids": []string{"t-1"}})
+		callExpectError(t, context.Background(), sess, "remove_play_queue_tracks", map[string]any{"remove_before_current": true})
 		callExpectError(t, context.Background(), sess, "start_scan", map[string]any{})
 	})
 
@@ -1278,6 +1280,242 @@ func TestAddToPlayQueue(t *testing.T) {
 	})
 }
 
+func TestRemovePlayQueueTracks(t *testing.T) {
+	t.Run("validation errors make zero upstream calls", func(t *testing.T) {
+		fake := testfake.New(sampleFakeOpts())
+		defer fake.Close()
+		sess, _ := startSession(t, fake.URL(), nil, nil, nil)
+		ctx := context.Background()
+
+		pairs501 := make([]map[string]any, 501)
+		for i := range pairs501 {
+			pairs501[i] = map[string]any{"index": i, "track_id": "t-1"}
+		}
+
+		cases := []struct {
+			name string
+			args map[string]any
+		}{
+			{"neither set", map[string]any{}},
+			{"both set", map[string]any{"pairs": []map[string]any{{"index": 0, "track_id": "t-1"}}, "remove_before_current": true}},
+			{"empty pairs", map[string]any{"pairs": []any{}}},
+			{"negative index", map[string]any{"pairs": []map[string]any{{"index": -1, "track_id": "t-1"}}}},
+			{"blank track_id", map[string]any{"pairs": []map[string]any{{"index": 0, "track_id": "  "}}}},
+			{"duplicate index", map[string]any{"pairs": []map[string]any{{"index": 0, "track_id": "t-1"}, {"index": 0, "track_id": "t-1"}}}},
+			{"pairs over 500", map[string]any{"pairs": pairs501}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fake.ResetRequests()
+				callExpectError(t, ctx, sess, "remove_play_queue_tracks", tc.args)
+				if reqs := fake.Requests(); len(reqs) != 0 {
+					t.Fatalf("expected 0 upstream calls, got %d: %+v", len(reqs), reqs)
+				}
+			})
+		}
+	})
+
+	t.Run("pre-write verification rejects mismatch, bounds, and active track", func(t *testing.T) {
+		idx := 1
+		posMS := int64(30000)
+		opts := sampleFakeOpts()
+		opts.PlayQueue = &testfake.PlayQueue{TrackIDs: []string{"t-1", "t-2", "t-3"}, CurrentIndex: &idx, Position: &posMS, Username: "alice"}
+		fake := testfake.New(opts)
+		defer fake.Close()
+		sess, _ := startSession(t, fake.URL(), nil, nil, nil)
+		ctx := context.Background()
+
+		for _, tc := range []struct {
+			name string
+			args map[string]any
+			want string
+		}{
+			{"out of bounds", map[string]any{"pairs": []map[string]any{{"index": 3, "track_id": "t-1"}}}, "out of bounds"},
+			{"track mismatch", map[string]any{"pairs": []map[string]any{{"index": 0, "track_id": "t-2"}}}, `expected "t-2", found "t-1"`},
+			{"active track rejected", map[string]any{"pairs": []map[string]any{{"index": 1, "track_id": "t-2"}}}, "currently active"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fake.ResetRequests()
+				msg := callExpectError(t, ctx, sess, "remove_play_queue_tracks", tc.args)
+				if !strings.Contains(msg, tc.want) {
+					t.Fatalf("err = %q, want substring %q", msg, tc.want)
+				}
+				for _, req := range fake.Requests() {
+					if strings.HasSuffix(req.Path, "/savePlayQueueByIndex") {
+						t.Fatalf("savePlayQueueByIndex must not be called on %s", tc.name)
+					}
+				}
+			})
+		}
+
+		// Legacy duplicate tracks: active first occurrence rejected, non-active duplicate succeeds.
+		legOpts := sampleFakeOpts()
+		legOpts.IndexBasedQueue = false
+		legPos := int64(12000)
+		legOpts.PlayQueue = &testfake.PlayQueue{TrackIDs: []string{"t-1", "t-2", "t-1"}, Current: "t-1", Position: &legPos, Username: "alice"}
+		legFake := testfake.New(legOpts)
+		defer legFake.Close()
+		legSess, _ := startSession(t, legFake.URL(), nil, nil, nil)
+
+		legFake.ResetRequests()
+		msg := callExpectError(t, ctx, legSess, "remove_play_queue_tracks", map[string]any{
+			"pairs": []map[string]any{{"index": 0, "track_id": "t-1"}},
+		})
+		if !strings.Contains(msg, "currently active") {
+			t.Fatalf("expected active track rejection on legacy index 0, got %q", msg)
+		}
+		for _, req := range legFake.Requests() {
+			if strings.HasSuffix(req.Path, "/savePlayQueue") {
+				t.Fatalf("savePlayQueue must not be called on active track rejection")
+			}
+		}
+
+		okOut, _ := callJSON(t, ctx, legSess, "remove_play_queue_tracks", map[string]any{
+			"pairs": []map[string]any{{"index": 2, "track_id": "t-1"}},
+		})
+		if int(okOut["removed_count"].(float64)) != 1 || int(okOut["queued_count"].(float64)) != 2 || int(okOut["effective_current_index"].(float64)) != 0 {
+			t.Fatalf("legacy duplicate removal out = %v", okOut)
+		}
+		if pq := legFake.SnapshotPlayQueue(); !slices.Equal(pq.TrackIDs, []string{"t-1", "t-2"}) || pq.Current != "t-1" || pq.Position == nil || *pq.Position != 12000 {
+			t.Fatalf("legacy pq after removal = %+v", pq)
+		}
+	})
+
+	t.Run("remove_before_current on indexed and legacy servers", func(t *testing.T) {
+		ctx := context.Background()
+
+		// Empty queue fails fast.
+		emptyFake := testfake.New(sampleFakeOpts())
+		defer emptyFake.Close()
+		emptySess, _ := startSession(t, emptyFake.URL(), nil, nil, nil)
+		callExpectError(t, ctx, emptySess, "remove_play_queue_tracks", map[string]any{"remove_before_current": true})
+
+		// Non-empty queue with no active track fails fast.
+		noCurOpts := sampleFakeOpts()
+		noCurOpts.PlayQueue = &testfake.PlayQueue{TrackIDs: []string{"t-1", "t-2"}, Username: "alice"}
+		noCurFake := testfake.New(noCurOpts)
+		defer noCurFake.Close()
+		noCurSess, _ := startSession(t, noCurFake.URL(), nil, nil, nil)
+		callExpectError(t, ctx, noCurSess, "remove_play_queue_tracks", map[string]any{"remove_before_current": true})
+
+		// current_index == 0 is a 0-write no-op.
+		zero := 0
+		zeroOpts := sampleFakeOpts()
+		zeroOpts.PlayQueue = &testfake.PlayQueue{TrackIDs: []string{"t-1", "t-2"}, CurrentIndex: &zero, Username: "alice"}
+		zeroFake := testfake.New(zeroOpts)
+		defer zeroFake.Close()
+		zeroSess, _ := startSession(t, zeroFake.URL(), nil, nil, nil)
+		callJSON(t, ctx, zeroSess, "get_server_info", map[string]any{})
+		zeroFake.ResetRequests()
+		noopOut, _ := callJSON(t, ctx, zeroSess, "remove_play_queue_tracks", map[string]any{"remove_before_current": true})
+		if int(noopOut["removed_count"].(float64)) != 0 || int(noopOut["queued_count"].(float64)) != 2 || int(noopOut["effective_current_index"].(float64)) != 0 || noopOut["effective_current_track_id"] != "t-1" {
+			t.Fatalf("noop out = %v", noopOut)
+		}
+		for _, req := range zeroFake.Requests() {
+			if strings.HasSuffix(req.Path, "/savePlayQueueByIndex") {
+				t.Fatalf("savePlayQueueByIndex must not be called on 0-write no-op")
+			}
+		}
+
+		// current_index > 0 trims before current and preserves position_ms (indexed).
+		idx := 2
+		posMS := int64(55000)
+		idxOpts := sampleFakeOpts()
+		idxOpts.PlayQueue = &testfake.PlayQueue{TrackIDs: []string{"t-1", "t-2", "t-3", "t-4"}, CurrentIndex: &idx, Position: &posMS, Username: "alice"}
+		idxFake := testfake.New(idxOpts)
+		defer idxFake.Close()
+		idxSess, _ := startSession(t, idxFake.URL(), nil, nil, nil)
+		trimOut, _ := callJSON(t, ctx, idxSess, "remove_play_queue_tracks", map[string]any{"remove_before_current": true})
+		if int(trimOut["removed_count"].(float64)) != 2 || int(trimOut["queued_count"].(float64)) != 2 || int(trimOut["effective_current_index"].(float64)) != 0 || trimOut["effective_current_track_id"] != "t-3" {
+			t.Fatalf("trim out = %v", trimOut)
+		}
+		if pq := idxFake.SnapshotPlayQueue(); !slices.Equal(pq.TrackIDs, []string{"t-3", "t-4"}) || *pq.CurrentIndex != 0 || pq.Position == nil || *pq.Position != 55000 {
+			t.Fatalf("after trim pq = %+v", pq)
+		}
+
+		// Legacy trim before current preserves current and position_ms.
+		legPos := int64(77000)
+		legOpts := sampleFakeOpts()
+		legOpts.IndexBasedQueue = false
+		legOpts.PlayQueue = &testfake.PlayQueue{TrackIDs: []string{"t-1", "t-2", "t-3"}, Current: "t-3", Position: &legPos, Username: "alice"}
+		legFake := testfake.New(legOpts)
+		defer legFake.Close()
+		legSess, _ := startSession(t, legFake.URL(), nil, nil, nil)
+		legOut, _ := callJSON(t, ctx, legSess, "remove_play_queue_tracks", map[string]any{"remove_before_current": true})
+		if int(legOut["removed_count"].(float64)) != 2 || int(legOut["queued_count"].(float64)) != 1 || int(legOut["effective_current_index"].(float64)) != 0 || legOut["effective_current_track_id"] != "t-3" {
+			t.Fatalf("legacy trim out = %v", legOut)
+		}
+		if pq := legFake.SnapshotPlayQueue(); !slices.Equal(pq.TrackIDs, []string{"t-3"}) || pq.Current != "t-3" || pq.Position == nil || *pq.Position != 77000 {
+			t.Fatalf("legacy after trim pq = %+v", pq)
+		}
+	})
+
+	t.Run("pairs adjust current_index and clear queue when all non-active tracks removed", func(t *testing.T) {
+		ctx := context.Background()
+
+		// Remove before and after active track (index 2 -> index 1), preserving position_ms.
+		idx := 2
+		posMS := int64(19000)
+		opts := sampleFakeOpts()
+		opts.PlayQueue = &testfake.PlayQueue{TrackIDs: []string{"t-1", "t-2", "t-3", "t-4", "t-5"}, CurrentIndex: &idx, Position: &posMS, Username: "alice"}
+		fake := testfake.New(opts)
+		defer fake.Close()
+		sess, _ := startSession(t, fake.URL(), nil, nil, nil)
+
+		out, _ := callJSON(t, ctx, sess, "remove_play_queue_tracks", map[string]any{
+			"pairs": []map[string]any{
+				{"index": 0, "track_id": "t-1"},
+				{"index": 4, "track_id": "t-5"},
+			},
+		})
+		if int(out["removed_count"].(float64)) != 2 || int(out["queued_count"].(float64)) != 3 || int(out["effective_current_index"].(float64)) != 1 || out["effective_current_track_id"] != "t-3" {
+			t.Fatalf("adjust out = %v", out)
+		}
+		if pq := fake.SnapshotPlayQueue(); !slices.Equal(pq.TrackIDs, []string{"t-2", "t-3", "t-4"}) || *pq.CurrentIndex != 1 || pq.Position == nil || *pq.Position != 19000 {
+			t.Fatalf("after adjust pq = %+v", pq)
+		}
+
+		// Removing all tracks when current_index is null clears the queue (queued_count: 0).
+		noCurOpts := sampleFakeOpts()
+		noCurOpts.PlayQueue = &testfake.PlayQueue{TrackIDs: []string{"t-1", "t-2"}, Username: "alice"}
+		noCurFake := testfake.New(noCurOpts)
+		defer noCurFake.Close()
+		noCurSess, _ := startSession(t, noCurFake.URL(), nil, nil, nil)
+
+		clrOut, _ := callJSON(t, ctx, noCurSess, "remove_play_queue_tracks", map[string]any{
+			"pairs": []map[string]any{
+				{"index": 0, "track_id": "t-1"},
+				{"index": 1, "track_id": "t-2"},
+			},
+		})
+		if int(clrOut["removed_count"].(float64)) != 2 || int(clrOut["queued_count"].(float64)) != 0 {
+			t.Fatalf("clear out = %v", clrOut)
+		}
+		if _, has := clrOut["effective_current_index"]; has {
+			t.Fatalf("cleared queue must omit effective_current_index: %v", clrOut)
+		}
+		if noCurFake.SnapshotPlayQueue() != nil {
+			t.Fatalf("expected queue cleared")
+		}
+
+		// Legacy RejectEmptySavePlayQueue surfaces uniform Error 10.
+		legOpts := sampleFakeOpts()
+		legOpts.IndexBasedQueue = false
+		legOpts.RejectEmptySavePlayQueue = true
+		legOpts.PlayQueue = &testfake.PlayQueue{TrackIDs: []string{"t-1"}, Username: "alice"}
+		legFake := testfake.New(legOpts)
+		defer legFake.Close()
+		legSess, _ := startSession(t, legFake.URL(), nil, nil, nil)
+
+		errMsg := callExpectError(t, ctx, legSess, "remove_play_queue_tracks", map[string]any{
+			"pairs": []map[string]any{{"index": 0, "track_id": "t-1"}},
+		})
+		if !strings.Contains(errMsg, "missing required parameter (10)") {
+			t.Fatalf("legacy full removal err = %q, want uniform Error 10", errMsg)
+		}
+	})
+}
+
 func TestPlaylistMutexSerialization(t *testing.T) {
 	fake := testfake.New(sampleFakeOpts())
 	defer fake.Close()
@@ -1635,8 +1873,8 @@ func TestSubprocessStdioFraming(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(tools.Tools) != 32 {
-		t.Fatalf("got %d tools over stdio, want 32", len(tools.Tools))
+	if len(tools.Tools) != 33 {
+		t.Fatalf("got %d tools over stdio, want 33", len(tools.Tools))
 	}
 
 	info, _ := callJSON(t, ctx, sess, "get_server_info", map[string]any{})

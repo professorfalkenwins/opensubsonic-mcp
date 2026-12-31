@@ -31,7 +31,7 @@ type updatePlaylistMetadataInput struct {
 }
 
 type trackIndexPair struct {
-	Index   int    `json:"index" jsonschema:"0-based track index in the playlist"`
+	Index   int    `json:"index" jsonschema:"0-based track index"`
 	TrackID string `json:"track_id" jsonschema:"Expected track ID at index"`
 }
 
@@ -65,6 +65,11 @@ type addToPlayQueueInput struct {
 	TrackIDs []string `json:"track_ids,omitempty" jsonschema:"Ordered track IDs to add (max 500; mutually exclusive with album_ids)"`
 	AlbumIDs []string `json:"album_ids,omitempty" jsonschema:"Ordered album IDs to resolve via getAlbum and add in album order (max 50 albums, max 500 resolved tracks; mutually exclusive with track_ids)"`
 	Position string   `json:"position,omitempty" jsonschema:"Where to place added tracks: append (default, at end of queue) or next (immediately after current track, or index 0 if empty/no active track)"`
+}
+
+type removePlayQueueTracksInput struct {
+	Pairs               []trackIndexPair `json:"pairs,omitempty" jsonschema:"Verified {index, track_id} pairs to remove (max 500; mutually exclusive with remove_before_current)"`
+	RemoveBeforeCurrent bool             `json:"remove_before_current,omitempty" jsonschema:"Remove all tracks before the live current_index while keeping the active track and position_ms intact (mutually exclusive with pairs)"`
 }
 
 type setPlayQueueInput struct {
@@ -144,6 +149,12 @@ func (s *Server) registerWriteTools() {
 		InputSchema: schemaFor[addToPlayQueueInput](withStringEnum("position", []string{"append", "next"})),
 		Annotations: annotations(false, false, false, false),
 	}, s.handleAddToPlayQueue)
+
+	mcp.AddTool[removePlayQueueTracksInput, any](s.mcp, &mcp.Tool{
+		Name:        "remove_play_queue_tracks",
+		Description: "Removes verified {index, track_id} pairs (refusing the active track) or trims tracks before the live current_index while keeping position_ms intact (supports indexBasedQueue with legacy fallback).",
+		Annotations: annotations(false, true, false, false),
+	}, s.handleRemovePlayQueueTracks)
 
 	mcp.AddTool[setPlayQueueInput, any](s.mcp, &mcp.Tool{
 		Name:        "set_play_queue",
@@ -261,6 +272,26 @@ func (s *Server) handleUpdatePlaylistMetadata(ctx context.Context, _ *mcp.CallTo
 	})
 }
 
+func validateTrackIndexPairs(pairs []trackIndexPair) (map[int]struct{}, error) {
+	if len(pairs) > maxBatchSize {
+		return nil, fmt.Errorf("pairs exceeds maximum batch size of %d (got %d); split into smaller calls", maxBatchSize, len(pairs))
+	}
+	seen := make(map[int]struct{}, len(pairs))
+	for i, pair := range pairs {
+		if pair.Index < 0 {
+			return nil, fmt.Errorf("pairs[%d].index must be >= 0 (got %d)", i, pair.Index)
+		}
+		if strings.TrimSpace(pair.TrackID) == "" {
+			return nil, fmt.Errorf("pairs[%d].track_id must not be empty or whitespace", i)
+		}
+		if _, dup := seen[pair.Index]; dup {
+			return nil, fmt.Errorf("duplicate index %d in pairs", pair.Index)
+		}
+		seen[pair.Index] = struct{}{}
+	}
+	return seen, nil
+}
+
 func (s *Server) handleRemovePlaylistTracks(ctx context.Context, _ *mcp.CallToolRequest, in removePlaylistTracksInput) (*mcp.CallToolResult, any, error) {
 	start := time.Now()
 	if strings.TrimSpace(in.PlaylistID) == "" {
@@ -269,21 +300,8 @@ func (s *Server) handleRemovePlaylistTracks(ctx context.Context, _ *mcp.CallTool
 	if len(in.Pairs) == 0 {
 		return errResult("pairs must not be empty")
 	}
-	if len(in.Pairs) > maxBatchSize {
-		return errResult(fmt.Sprintf("pairs exceeds maximum batch size of %d (got %d); split into smaller calls", maxBatchSize, len(in.Pairs)))
-	}
-	seen := make(map[int]struct{}, len(in.Pairs))
-	for i, pair := range in.Pairs {
-		if pair.Index < 0 {
-			return errResult(fmt.Sprintf("pairs[%d].index must be >= 0 (got %d)", i, pair.Index))
-		}
-		if strings.TrimSpace(pair.TrackID) == "" {
-			return errResult(fmt.Sprintf("pairs[%d].track_id must not be empty or whitespace", i))
-		}
-		if _, dup := seen[pair.Index]; dup {
-			return errResult(fmt.Sprintf("duplicate index %d in pairs", pair.Index))
-		}
-		seen[pair.Index] = struct{}{}
+	if _, err := validateTrackIndexPairs(in.Pairs); err != nil {
+		return errResult(err.Error())
 	}
 
 	s.playlistMu.Lock()
@@ -692,6 +710,120 @@ func (s *Server) handleAddToPlayQueue(ctx context.Context, _ *mcp.CallToolReques
 		"added_count":       len(toAdd),
 		"queued_count":      len(newIDs),
 		"inserted_at_index": insertedAt,
+	}
+	applyPlayQueueMeta(res, meta)
+	return jsonResult(res)
+}
+
+func (s *Server) handleRemovePlayQueueTracks(ctx context.Context, _ *mcp.CallToolRequest, in removePlayQueueTracksInput) (*mcp.CallToolResult, any, error) {
+	start := time.Now()
+	hasPairs := len(in.Pairs) > 0
+	if hasPairs && in.RemoveBeforeCurrent {
+		return errResult("specify either pairs or remove_before_current, not both")
+	}
+	if !hasPairs && !in.RemoveBeforeCurrent {
+		return errResult("specify non-empty pairs or remove_before_current=true")
+	}
+	var seen map[int]struct{}
+	if hasPairs {
+		var err error
+		seen, err = validateTrackIndexPairs(in.Pairs)
+		if err != nil {
+			return errResult(err.Error())
+		}
+	}
+
+	s.playQueueMu.Lock()
+	defer s.playQueueMu.Unlock()
+
+	caps, err := s.client.Capabilities(ctx)
+	if err != nil {
+		s.logCall("remove_play_queue_tracks", start, callMetrics{route: "getOpenSubsonicExtensions", upstreamCalls: 1}, err)
+		return errResult(err.Error())
+	}
+
+	getEp, saveEp := playQueueEndpoints(caps.IndexBasedQueue)
+	m := callMetrics{route: getEp + "+" + saveEp, upstreamCalls: 1, pagesScanned: 1}
+	var callErr error
+	defer func() { s.logCall("remove_play_queue_tracks", start, m, callErr) }()
+
+	live, err := s.fetchLivePlayQueue(ctx, caps)
+	if err != nil {
+		callErr = err
+		return errResult(callErr.Error())
+	}
+	m.itemsScanned = len(live.entries)
+
+	var (
+		remaining     []string
+		removedCount  int
+		newCurrentIdx *int
+		newPos        *int64
+	)
+	if in.RemoveBeforeCurrent {
+		if len(live.entries) == 0 || live.currentIdx == nil {
+			callErr = fmt.Errorf("play queue has no active track to trim before")
+			return errResult(callErr.Error())
+		}
+		if *live.currentIdx == 0 {
+			m.route = getEp
+			return jsonResult(map[string]any{
+				"removed_count":              0,
+				"queued_count":               len(live.entries),
+				"effective_current_index":    0,
+				"effective_current_track_id": live.entries[0],
+			})
+		}
+		removedCount = *live.currentIdx
+		remaining = live.entries[*live.currentIdx:]
+		zero := 0
+		newCurrentIdx = &zero
+		newPos = live.position
+	} else {
+		for _, pair := range in.Pairs {
+			if pair.Index >= len(live.entries) {
+				callErr = fmt.Errorf("index %d out of bounds for play queue length %d", pair.Index, len(live.entries))
+				return errResult(callErr.Error())
+			}
+			if actual := live.entries[pair.Index]; actual != pair.TrackID {
+				callErr = fmt.Errorf("track mismatch at index %d: expected %q, found %q", pair.Index, pair.TrackID, actual)
+				return errResult(callErr.Error())
+			}
+			if live.currentIdx != nil && pair.Index == *live.currentIdx {
+				callErr = fmt.Errorf("cannot remove currently active track at index %d (%q); use set_play_queue to replace or clear the queue", pair.Index, pair.TrackID)
+				return errResult(callErr.Error())
+			}
+		}
+		remaining = make([]string, 0, len(live.entries)-len(seen))
+		removedBefore := 0
+		for i, id := range live.entries {
+			if _, drop := seen[i]; drop {
+				if live.currentIdx != nil && i < *live.currentIdx {
+					removedBefore++
+				}
+				continue
+			}
+			remaining = append(remaining, id)
+		}
+		removedCount = len(seen)
+		if live.currentIdx != nil {
+			adj := *live.currentIdx - removedBefore
+			newCurrentIdx = &adj
+			newPos = live.position
+		}
+	}
+
+	m.upstreamCalls = 2
+	m.itemsMatched = removedCount
+	meta, err := s.savePlayQueueState(ctx, caps, remaining, newCurrentIdx, newPos)
+	if err != nil {
+		callErr = err
+		return errResult(callErr.Error())
+	}
+
+	res := map[string]any{
+		"removed_count": removedCount,
+		"queued_count":  len(remaining),
 	}
 	applyPlayQueueMeta(res, meta)
 	return jsonResult(res)
