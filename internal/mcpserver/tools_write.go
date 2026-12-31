@@ -61,6 +61,12 @@ type removeRatingInput struct {
 	TargetID   string `json:"target_id" jsonschema:"Target entity ID"`
 }
 
+type addToPlayQueueInput struct {
+	TrackIDs []string `json:"track_ids,omitempty" jsonschema:"Ordered track IDs to add (max 500; mutually exclusive with album_ids)"`
+	AlbumIDs []string `json:"album_ids,omitempty" jsonschema:"Ordered album IDs to resolve via getAlbum and add in album order (max 50 albums, max 500 resolved tracks; mutually exclusive with track_ids)"`
+	Position string   `json:"position,omitempty" jsonschema:"Where to place added tracks: append (default, at end of queue) or next (immediately after current track, or index 0 if empty/no active track)"`
+}
+
 type setPlayQueueInput struct {
 	TrackIDs       []string `json:"track_ids" jsonschema:"Ordered track IDs replacing the queue (max 500; pass [] to clear the queue)"`
 	CurrentIndex   *int     `json:"current_index,omitempty" jsonschema:"Optional 0-based active track index"`
@@ -131,6 +137,13 @@ func (s *Server) registerWriteTools() {
 		InputSchema: schemaFor[removeRatingInput](withStringEnum("target_type", ratingTargetTypes)),
 		Annotations: annotations(false, false, true, false),
 	}, s.handleRemoveRating)
+
+	mcp.AddTool[addToPlayQueueInput, any](s.mcp, &mcp.Tool{
+		Name:        "add_to_play_queue",
+		Description: "Appends tracks or albums to the saved cross-device play queue, or inserts them next after the active track (supports indexBasedQueue with legacy fallback).",
+		InputSchema: schemaFor[addToPlayQueueInput](withStringEnum("position", []string{"append", "next"})),
+		Annotations: annotations(false, false, false, false),
+	}, s.handleAddToPlayQueue)
 
 	mcp.AddTool[setPlayQueueInput, any](s.mcp, &mcp.Tool{
 		Name:        "set_play_queue",
@@ -535,6 +548,153 @@ func applyPlayQueueMeta(res map[string]any, meta savedPlayQueueMeta) {
 	if meta.fallbackNote != "" {
 		res["fallback_note"] = meta.fallbackNote
 	}
+}
+
+func (s *Server) handleAddToPlayQueue(ctx context.Context, _ *mcp.CallToolRequest, in addToPlayQueueInput) (*mcp.CallToolResult, any, error) {
+	start := time.Now()
+	pos := in.Position
+	if pos == "" {
+		pos = "append"
+	}
+	if pos != "append" && pos != "next" {
+		return errResult(fmt.Sprintf("invalid position %q (must be append or next)", in.Position))
+	}
+	hasTracks := len(in.TrackIDs) > 0
+	hasAlbums := len(in.AlbumIDs) > 0
+	if hasTracks && hasAlbums {
+		return errResult("specify either track_ids or album_ids, not both")
+	}
+	if !hasTracks && !hasAlbums {
+		return errResult("specify non-empty track_ids or album_ids")
+	}
+	if hasTracks {
+		if err := validateBatchIDs("track_ids", in.TrackIDs, maxBatchSize); err != nil {
+			return errResult(err.Error())
+		}
+	} else {
+		if err := validateBatchIDs("album_ids", in.AlbumIDs, maxPlayQueueAlbums); err != nil {
+			return errResult(err.Error())
+		}
+	}
+
+	var (
+		m       callMetrics
+		callErr error
+	)
+	defer func() { s.logCall("add_to_play_queue", start, m, callErr) }()
+
+	var toAdd []string
+	if hasTracks {
+		toAdd = in.TrackIDs
+	} else {
+		// Resolve album_ids before acquiring playQueueMu to keep the read-modify-write window short.
+		m.route = "getAlbum"
+		cache := make(map[string][]string, len(in.AlbumIDs))
+		for _, albumID := range in.AlbumIDs {
+			ids, ok := cache[albumID]
+			if !ok {
+				var al *subsonic.AlbumID3
+				m.upstreamCalls++
+				m.pagesScanned++
+				al, callErr = s.client.GetAlbum(ctx, albumID)
+				if callErr != nil {
+					return errResult(callErr.Error())
+				}
+				if al == nil {
+					callErr = fmt.Errorf("album %q not found", albumID)
+					return errResult(callErr.Error())
+				}
+				if len(al.Song) == 0 {
+					callErr = fmt.Errorf("album %q has no tracks", albumID)
+					return errResult(callErr.Error())
+				}
+				ids = make([]string, len(al.Song))
+				for i, sg := range al.Song {
+					ids[i] = sg.ID
+				}
+				m.itemsScanned += len(ids)
+				cache[albumID] = ids
+			}
+			if len(toAdd)+len(ids) > maxBatchSize {
+				callErr = fmt.Errorf("resolved tracks from album_ids exceed maximum batch size of %d (got %d); split into smaller calls", maxBatchSize, len(toAdd)+len(ids))
+				return errResult(callErr.Error())
+			}
+			toAdd = append(toAdd, ids...)
+		}
+	}
+
+	s.playQueueMu.Lock()
+	defer s.playQueueMu.Unlock()
+
+	caps, err := s.client.Capabilities(ctx)
+	if err != nil {
+		callErr = err
+		m.upstreamCalls++
+		if hasAlbums {
+			m.route = "getAlbum+getOpenSubsonicExtensions"
+		} else {
+			m.route = "getOpenSubsonicExtensions"
+		}
+		return errResult(callErr.Error())
+	}
+
+	getEp, saveEp := playQueueEndpoints(caps.IndexBasedQueue)
+	if hasAlbums {
+		m.route = "getAlbum+" + getEp + "+" + saveEp
+	} else {
+		m.route = getEp + "+" + saveEp
+	}
+
+	m.upstreamCalls++
+	m.pagesScanned++
+	live, err := s.fetchLivePlayQueue(ctx, caps)
+	if err != nil {
+		callErr = err
+		return errResult(callErr.Error())
+	}
+	m.itemsScanned += len(live.entries)
+
+	var (
+		newIDs        []string
+		insertedAt    int
+		newCurrentIdx *int
+		newPos        *int64
+	)
+	if len(live.entries) == 0 {
+		newIDs = toAdd
+		insertedAt = 0
+		zero := 0
+		newCurrentIdx = &zero
+	} else if pos == "append" {
+		insertedAt = len(live.entries)
+		newIDs = append(slices.Clone(live.entries), toAdd...)
+		newCurrentIdx = live.currentIdx
+		newPos = live.position
+	} else if live.currentIdx != nil {
+		insertedAt = *live.currentIdx + 1
+		newIDs = slices.Insert(slices.Clone(live.entries), insertedAt, toAdd...)
+		newCurrentIdx = live.currentIdx
+		newPos = live.position
+	} else {
+		insertedAt = 0
+		newIDs = slices.Insert(slices.Clone(live.entries), 0, toAdd...)
+	}
+
+	m.upstreamCalls++
+	m.itemsMatched = len(toAdd)
+	meta, err := s.savePlayQueueState(ctx, caps, newIDs, newCurrentIdx, newPos)
+	if err != nil {
+		callErr = err
+		return errResult(callErr.Error())
+	}
+
+	res := map[string]any{
+		"added_count":       len(toAdd),
+		"queued_count":      len(newIDs),
+		"inserted_at_index": insertedAt,
+	}
+	applyPlayQueueMeta(res, meta)
+	return jsonResult(res)
 }
 
 func (s *Server) handleSetPlayQueue(ctx context.Context, _ *mcp.CallToolRequest, in setPlayQueueInput) (*mcp.CallToolResult, any, error) {
