@@ -650,14 +650,18 @@ func TestCUJ5_PlayQueueIndexBasedAndLegacy(t *testing.T) {
 		})
 	}
 
-	t.Run("set_play_queue validation errors and omitted targets", func(t *testing.T) {
+	t.Run("set_play_queue validation errors, empty clear, and omitted targets", func(t *testing.T) {
 		fake := testfake.New(sampleFakeOpts())
 		defer fake.Close()
 		sess, _ := startSession(t, fake.URL(), nil, nil, nil)
 		ctx := context.Background()
 
 		bad := []map[string]any{
-			{"track_ids": []string{}},
+			{},
+			{"track_ids": nil},
+			{"track_ids": []string{}, "current_index": 0},
+			{"track_ids": []string{}, "current_track_id": "t-1"},
+			{"track_ids": []string{}, "position_ms": 100},
 			{"track_ids": []string{"t-1"}, "current_index": -1},
 			{"track_ids": []string{"t-1"}, "current_index": 1},
 			{"track_ids": []string{"t-1"}, "current_track_id": "nope"},
@@ -666,8 +670,11 @@ func TestCUJ5_PlayQueueIndexBasedAndLegacy(t *testing.T) {
 			{"track_ids": []string{"t-1"}, "position_ms": 100},
 		}
 		for i, args := range bad {
+			fake.ResetRequests()
 			callExpectError(t, ctx, sess, "set_play_queue", args)
-			_ = i
+			if reqs := fake.Requests(); len(reqs) != 0 {
+				t.Fatalf("case %d made %d upstream requests on validation error, want 0", i, len(reqs))
+			}
 		}
 
 		fake.ResetRequests()
@@ -679,6 +686,43 @@ func TestCUJ5_PlayQueueIndexBasedAndLegacy(t *testing.T) {
 		last := reqs[len(reqs)-1]
 		if last.Form.Has("current") || last.Form.Has("currentIndex") || last.Form.Has("position") {
 			t.Fatalf("expected current/currentIndex/position omitted, got %v", last.Form)
+		}
+
+		// Explicit empty track_ids clears an existing queue (indexed).
+		clearOut, _ := callJSON(t, ctx, sess, "set_play_queue", map[string]any{"track_ids": []string{}})
+		if len(clearOut) != 1 || int(clearOut["queued_count"].(float64)) != 0 {
+			t.Fatalf("unexpected clear result: %v", clearOut)
+		}
+		if fake.SnapshotPlayQueue() != nil {
+			t.Fatalf("expected queue cleared by set_play_queue([])")
+		}
+		last = fake.Requests()[len(fake.Requests())-1]
+		if last.Form.Has("id") || last.Form.Has("currentIndex") || last.Form.Has("position") {
+			t.Fatalf("expected empty savePlayQueueByIndex params, got %v", last.Form)
+		}
+
+		// Legacy empty clear succeeds when supported and surfaces Error 10 when rejected.
+		legOpts := sampleFakeOpts()
+		legOpts.IndexBasedQueue = false
+		legOpts.PlayQueue = &testfake.PlayQueue{TrackIDs: []string{"t-1"}, Current: "t-1", Username: "alice"}
+		legFake := testfake.New(legOpts)
+		defer legFake.Close()
+		legSess, _ := startSession(t, legFake.URL(), nil, nil, nil)
+		legOut, _ := callJSON(t, ctx, legSess, "set_play_queue", map[string]any{"track_ids": []string{}})
+		if len(legOut) != 1 || int(legOut["queued_count"].(float64)) != 0 {
+			t.Fatalf("unexpected legacy clear result: %v", legOut)
+		}
+		if legFake.SnapshotPlayQueue() != nil {
+			t.Fatalf("expected legacy queue cleared by set_play_queue([])")
+		}
+
+		legOpts.RejectEmptySavePlayQueue = true
+		legRejectFake := testfake.New(legOpts)
+		defer legRejectFake.Close()
+		legRejectSess, _ := startSession(t, legRejectFake.URL(), nil, nil, nil)
+		errMsg := callExpectError(t, ctx, legRejectSess, "set_play_queue", map[string]any{"track_ids": []string{}})
+		if !strings.Contains(errMsg, "missing required parameter (10)") {
+			t.Fatalf("legacy set_play_queue([]) err = %q, want uniform Error 10", errMsg)
 		}
 	})
 }

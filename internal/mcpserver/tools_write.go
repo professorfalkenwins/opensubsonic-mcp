@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -61,7 +62,7 @@ type removeRatingInput struct {
 }
 
 type setPlayQueueInput struct {
-	TrackIDs       []string `json:"track_ids" jsonschema:"Ordered track IDs replacing the queue (non-empty, max 500)"`
+	TrackIDs       []string `json:"track_ids" jsonschema:"Ordered track IDs replacing the queue (max 500; pass [] to clear the queue)"`
 	CurrentIndex   *int     `json:"current_index,omitempty" jsonschema:"Optional 0-based active track index"`
 	CurrentTrackID *string  `json:"current_track_id,omitempty" jsonschema:"Optional active track ID (must exist in track_ids)"`
 	PositionMS     *int64   `json:"position_ms,omitempty" jsonschema:"Optional playback position in milliseconds (>= 0; requires current_index or current_track_id)"`
@@ -133,13 +134,13 @@ func (s *Server) registerWriteTools() {
 
 	mcp.AddTool[setPlayQueueInput, any](s.mcp, &mcp.Tool{
 		Name:        "set_play_queue",
-		Description: "Replaces the saved cross-device play queue (gated on indexBasedQueue capability).",
+		Description: "Replaces the saved cross-device play queue, or clears it when track_ids is [] (supports indexBasedQueue with legacy fallback).",
 		Annotations: annotations(false, true, true, false),
 	}, s.handleSetPlayQueue)
 
 	mcp.AddTool[emptyInput, any](s.mcp, &mcp.Tool{
 		Name:        "delete_play_queue",
-		Description: "Clears the saved cross-device play queue (gated on indexBasedQueue capability).",
+		Description: "Clears the saved cross-device play queue (supports indexBasedQueue with legacy fallback).",
 		Annotations: annotations(false, true, true, false),
 	}, s.handleDeletePlayQueue)
 
@@ -419,16 +420,136 @@ func (s *Server) handleRating(ctx context.Context, tool, targetType, targetID st
 	return jsonResult(map[string]any{"ok": true})
 }
 
+func playQueueEndpoints(indexBased bool) (getEp, saveEp string) {
+	if indexBased {
+		return "getPlayQueueByIndex", "savePlayQueueByIndex"
+	}
+	return "getPlayQueue", "savePlayQueue"
+}
+
+type livePlayQueue struct {
+	entries    []string
+	currentIdx *int
+	position   *int64
+}
+
+func (s *Server) fetchLivePlayQueue(ctx context.Context, caps subsonic.Capabilities) (livePlayQueue, error) {
+	var (
+		pq  *subsonic.PlayQueue
+		err error
+	)
+	if caps.IndexBasedQueue {
+		pq, err = s.client.GetPlayQueueByIndex(ctx)
+	} else {
+		pq, err = s.client.GetPlayQueue(ctx)
+	}
+	var apiErr *subsonic.APIError
+	if errors.As(err, &apiErr) && apiErr.Code == 70 {
+		return livePlayQueue{}, nil
+	}
+	if err != nil {
+		return livePlayQueue{}, err
+	}
+	if pq == nil {
+		return livePlayQueue{}, nil
+	}
+	entries := make([]string, len(pq.Entry))
+	for i, e := range pq.Entry {
+		entries[i] = e.ID
+	}
+	var currentIdx *int
+	if caps.IndexBasedQueue {
+		if pq.CurrentIndex != nil && *pq.CurrentIndex >= 0 && *pq.CurrentIndex < len(entries) {
+			idx := *pq.CurrentIndex
+			currentIdx = &idx
+		}
+	} else if pq.Current != nil {
+		if idx := slices.Index(entries, *pq.Current); idx >= 0 {
+			currentIdx = &idx
+		}
+	}
+	var pos *int64
+	if currentIdx != nil && pq.Position != nil {
+		p := *pq.Position
+		pos = &p
+	}
+	return livePlayQueue{
+		entries:    entries,
+		currentIdx: currentIdx,
+		position:   pos,
+	}, nil
+}
+
+type savedPlayQueueMeta struct {
+	effIdx       *int
+	effTrackID   *string
+	fallbackNote string
+}
+
+func (s *Server) savePlayQueueState(ctx context.Context, caps subsonic.Capabilities, ids []string, currentIdx *int, pos *int64) (savedPlayQueueMeta, error) {
+	if len(ids) == 0 {
+		if caps.IndexBasedQueue {
+			return savedPlayQueueMeta{}, s.client.SavePlayQueueByIndex(ctx, subsonic.SavePlayQueueParams{})
+		}
+		return savedPlayQueueMeta{}, s.client.SavePlayQueue(ctx, subsonic.SavePlayQueueParams{})
+	}
+	var meta savedPlayQueueMeta
+	if caps.IndexBasedQueue {
+		if currentIdx != nil {
+			idx := *currentIdx
+			id := ids[idx]
+			meta.effIdx = &idx
+			meta.effTrackID = &id
+		}
+		err := s.client.SavePlayQueueByIndex(ctx, subsonic.SavePlayQueueParams{
+			IDs:          ids,
+			CurrentIndex: currentIdx,
+			Position:     pos,
+		})
+		return meta, err
+	}
+	var targetID *string
+	if currentIdx != nil {
+		id := ids[*currentIdx]
+		first := slices.Index(ids, id)
+		meta.effIdx = &first
+		meta.effTrackID = &id
+		targetID = &id
+		if first != *currentIdx {
+			meta.fallbackNote = fmt.Sprintf("server lacks indexBasedQueue; duplicate track_id %q collapsed from index %d to first occurrence at index %d", id, *currentIdx, first)
+		}
+	}
+	err := s.client.SavePlayQueue(ctx, subsonic.SavePlayQueueParams{
+		IDs:      ids,
+		Current:  targetID,
+		Position: pos,
+	})
+	return meta, err
+}
+
+func applyPlayQueueMeta(res map[string]any, meta savedPlayQueueMeta) {
+	if meta.effIdx != nil {
+		res["effective_current_index"] = *meta.effIdx
+		res["effective_current_track_id"] = *meta.effTrackID
+	}
+	if meta.fallbackNote != "" {
+		res["fallback_note"] = meta.fallbackNote
+	}
+}
+
 func (s *Server) handleSetPlayQueue(ctx context.Context, _ *mcp.CallToolRequest, in setPlayQueueInput) (*mcp.CallToolResult, any, error) {
 	start := time.Now()
-	if len(in.TrackIDs) == 0 {
-		return errResult("track_ids must not be empty")
+	if in.TrackIDs == nil {
+		return errResult("track_ids must be provided (pass [] to clear the queue)")
 	}
 	if err := validateBatchIDs("track_ids", in.TrackIDs, maxBatchSize); err != nil {
 		return errResult(err.Error())
 	}
 	if in.CurrentIndex != nil && in.CurrentTrackID != nil {
 		return errResult("specify at most one of current_index or current_track_id")
+	}
+	if len(in.TrackIDs) == 0 && (in.CurrentIndex != nil || in.CurrentTrackID != nil || in.PositionMS != nil) {
+		return errResult("current_index, current_track_id, and position_ms are not allowed when track_ids is empty")
 	}
 	if in.PositionMS != nil {
 		if *in.PositionMS < 0 {
@@ -440,24 +561,22 @@ func (s *Server) handleSetPlayQueue(ctx context.Context, _ *mcp.CallToolRequest,
 	}
 
 	var targetIdx *int
-	var targetID *string
 	if in.CurrentIndex != nil {
 		idx := *in.CurrentIndex
 		if idx < 0 || idx >= len(in.TrackIDs) {
 			return errResult(fmt.Sprintf("current_index %d out of bounds for track_ids length %d", idx, len(in.TrackIDs)))
 		}
-		id := in.TrackIDs[idx]
 		targetIdx = &idx
-		targetID = &id
 	} else if in.CurrentTrackID != nil {
 		idx := slices.Index(in.TrackIDs, *in.CurrentTrackID)
 		if idx < 0 {
 			return errResult(fmt.Sprintf("current_track_id %q not found in track_ids", *in.CurrentTrackID))
 		}
-		id := *in.CurrentTrackID
 		targetIdx = &idx
-		targetID = &id
 	}
+
+	s.playQueueMu.Lock()
+	defer s.playQueueMu.Unlock()
 
 	caps, err := s.client.Capabilities(ctx)
 	if err != nil {
@@ -465,60 +584,29 @@ func (s *Server) handleSetPlayQueue(ctx context.Context, _ *mcp.CallToolRequest,
 		return errResult(err.Error())
 	}
 
-	res := map[string]any{"queued_count": len(in.TrackIDs)}
-	route := "savePlayQueue"
-	if caps.IndexBasedQueue {
-		route = "savePlayQueueByIndex"
-		err = s.client.SavePlayQueueByIndex(ctx, subsonic.SavePlayQueueParams{
-			IDs:          in.TrackIDs,
-			CurrentIndex: targetIdx,
-			Position:     in.PositionMS,
-		})
-		if targetIdx != nil {
-			res["effective_current_index"] = *targetIdx
-			res["effective_current_track_id"] = *targetID
-		}
-	} else {
-		var effIdx *int
-		if targetID != nil {
-			first := slices.Index(in.TrackIDs, *targetID)
-			effIdx = &first
-			if in.CurrentIndex != nil && first != *in.CurrentIndex {
-				res["fallback_note"] = fmt.Sprintf("server lacks indexBasedQueue; duplicate track_id %q collapsed from index %d to first occurrence at index %d", *targetID, *in.CurrentIndex, first)
-			}
-		}
-		err = s.client.SavePlayQueue(ctx, subsonic.SavePlayQueueParams{
-			IDs:      in.TrackIDs,
-			Current:  targetID,
-			Position: in.PositionMS,
-		})
-		if effIdx != nil {
-			res["effective_current_index"] = *effIdx
-			res["effective_current_track_id"] = *targetID
-		}
-	}
-
+	_, route := playQueueEndpoints(caps.IndexBasedQueue)
+	meta, err := s.savePlayQueueState(ctx, caps, in.TrackIDs, targetIdx, in.PositionMS)
 	s.logCall("set_play_queue", start, callMetrics{route: route, upstreamCalls: 1}, err)
 	if err != nil {
 		return errResult(err.Error())
 	}
+	res := map[string]any{"queued_count": len(in.TrackIDs)}
+	applyPlayQueueMeta(res, meta)
 	return jsonResult(res)
 }
 
 func (s *Server) handleDeletePlayQueue(ctx context.Context, _ *mcp.CallToolRequest, _ emptyInput) (*mcp.CallToolResult, any, error) {
 	start := time.Now()
+	s.playQueueMu.Lock()
+	defer s.playQueueMu.Unlock()
+
 	caps, err := s.client.Capabilities(ctx)
 	if err != nil {
 		s.logCall("delete_play_queue", start, callMetrics{route: "getOpenSubsonicExtensions", upstreamCalls: 1}, err)
 		return errResult(err.Error())
 	}
-	route := "savePlayQueue"
-	if caps.IndexBasedQueue {
-		route = "savePlayQueueByIndex"
-		err = s.client.SavePlayQueueByIndex(ctx, subsonic.SavePlayQueueParams{})
-	} else {
-		err = s.client.SavePlayQueue(ctx, subsonic.SavePlayQueueParams{})
-	}
+	_, route := playQueueEndpoints(caps.IndexBasedQueue)
+	_, err = s.savePlayQueueState(ctx, caps, nil, nil, nil)
 	s.logCall("delete_play_queue", start, callMetrics{route: route, upstreamCalls: 1}, err)
 	if err != nil {
 		return errResult(err.Error())
