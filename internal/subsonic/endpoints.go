@@ -34,6 +34,27 @@ type SongsByGenreParams struct {
 	MusicFolderID string
 }
 
+// ArtistInfo2Params configures getArtistInfo2.
+type ArtistInfo2Params struct {
+	ID                string
+	Count             *int
+	IncludeNotPresent bool
+}
+
+// TopSongsParams configures getTopSongs.
+type TopSongsParams struct {
+	Artist string
+	ID     string
+	Count  int
+}
+
+// SonicPathParams configures findSonicPath.
+type SonicPathParams struct {
+	StartSongID string
+	EndSongID   string
+	Count       int
+}
+
 // Search3Params configures search3.
 type Search3Params struct {
 	Query         string
@@ -78,7 +99,7 @@ type ScrobbleParams struct {
 	Time       *int64
 }
 
-// --- Read endpoints (17, retrySafe: true) ---
+// --- Read endpoints (23, retrySafe: true) ---
 
 // Ping calls /rest/ping.
 func (c *Client) Ping(ctx context.Context) error {
@@ -218,6 +239,89 @@ func (c *Client) GetSongsByGenre(ctx context.Context, p SongsByGenreParams) ([]C
 		return nil, nil
 	}
 	return resp.SongsByGenre.Song, nil
+}
+
+// GetSimilarSongs calls /rest/getSimilarSongs.
+func (c *Client) GetSimilarSongs(ctx context.Context, id string, count int) ([]Child, error) {
+	q := idQuery(id)
+	setPosInt(q, "count", count)
+	resp, err := c.call(ctx, "getSimilarSongs", q, true)
+	if err != nil {
+		return nil, err
+	}
+	if resp.SimilarSongs == nil {
+		return nil, nil
+	}
+	return resp.SimilarSongs.Song, nil
+}
+
+// GetSimilarSongs2 calls /rest/getSimilarSongs2.
+func (c *Client) GetSimilarSongs2(ctx context.Context, id string, count int) ([]Child, error) {
+	q := idQuery(id)
+	setPosInt(q, "count", count)
+	resp, err := c.call(ctx, "getSimilarSongs2", q, true)
+	if err != nil {
+		return nil, err
+	}
+	if resp.SimilarSongs2 == nil {
+		return nil, nil
+	}
+	return resp.SimilarSongs2.Song, nil
+}
+
+// GetArtistInfo2 calls /rest/getArtistInfo2.
+func (c *Client) GetArtistInfo2(ctx context.Context, p ArtistInfo2Params) (*ArtistInfo2, error) {
+	q := idQuery(p.ID)
+	setOptInt(q, "count", p.Count)
+	if p.IncludeNotPresent {
+		q.Set("includeNotPresent", "true")
+	}
+	resp, err := c.call(ctx, "getArtistInfo2", q, true)
+	if err != nil {
+		return nil, err
+	}
+	return resp.ArtistInfo2, nil
+}
+
+// GetTopSongs calls /rest/getTopSongs.
+func (c *Client) GetTopSongs(ctx context.Context, p TopSongsParams) ([]Child, error) {
+	q := url.Values{}
+	setNonEmpty(q, "artist", p.Artist)
+	setNonEmpty(q, "id", p.ID)
+	setPosInt(q, "count", p.Count)
+	resp, err := c.call(ctx, "getTopSongs", q, true)
+	if err != nil {
+		return nil, err
+	}
+	if resp.TopSongs == nil {
+		return nil, nil
+	}
+	return resp.TopSongs.Song, nil
+}
+
+// GetSonicSimilarTracks calls /rest/getSonicSimilarTracks.
+func (c *Client) GetSonicSimilarTracks(ctx context.Context, id string, count int) ([]SonicMatch, error) {
+	q := idQuery(id)
+	setPosInt(q, "count", count)
+	resp, err := c.call(ctx, "getSonicSimilarTracks", q, true)
+	if err != nil {
+		return nil, err
+	}
+	return resp.SonicMatch, nil
+}
+
+// FindSonicPath calls /rest/findSonicPath.
+func (c *Client) FindSonicPath(ctx context.Context, p SonicPathParams) ([]SonicMatch, error) {
+	q := url.Values{
+		"startSongId": {p.StartSongID},
+		"endSongId":   {p.EndSongID},
+	}
+	setPosInt(q, "count", p.Count)
+	resp, err := c.call(ctx, "findSonicPath", q, true)
+	if err != nil {
+		return nil, err
+	}
+	return resp.SonicMatch, nil
 }
 
 // GetStarred2 calls /rest/getStarred2.

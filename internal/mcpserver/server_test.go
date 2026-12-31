@@ -246,6 +246,11 @@ func TestToolsListZeroUpstreamCallsAndAnnotations(t *testing.T) {
 		"list_playlists":           {true, false, true, false},
 		"get_play_queue":           {true, false, true, false},
 		"get_scan_status":          {true, false, true, false},
+		"get_similar_tracks":       {true, false, true, false},
+		"get_artist_info":          {true, false, true, false},
+		"get_top_tracks":           {true, false, true, false},
+		"get_sonic_similar_tracks": {true, false, true, false},
+		"get_sonic_path":           {true, false, true, false},
 		"create_playlist":          {false, false, false, false},
 		"add_playlist_tracks":      {false, false, false, false},
 		"update_playlist_metadata": {false, false, true, false},
@@ -478,8 +483,8 @@ func TestCUJ4_OfflineStartupReadOnlyAndStartScanPermission(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ListTools: %v", err)
 		}
-		if len(res.Tools) != 26 {
-			t.Fatalf("got %d tools, want 26", len(res.Tools))
+		if len(res.Tools) != 31 {
+			t.Fatalf("got %d tools, want 31", len(res.Tools))
 		}
 	})
 
@@ -492,8 +497,8 @@ func TestCUJ4_OfflineStartupReadOnlyAndStartScanPermission(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ListTools: %v", err)
 		}
-		if len(res.Tools) != 13 {
-			t.Fatalf("read-only got %d tools, want 13", len(res.Tools))
+		if len(res.Tools) != 18 {
+			t.Fatalf("read-only got %d tools, want 18", len(res.Tools))
 		}
 		for _, tool := range res.Tools {
 			if !tool.Annotations.ReadOnlyHint {
@@ -1280,8 +1285,8 @@ func TestSubprocessStdioFraming(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(tools.Tools) != 26 {
-		t.Fatalf("got %d tools over stdio, want 26", len(tools.Tools))
+	if len(tools.Tools) != 31 {
+		t.Fatalf("got %d tools over stdio, want 31", len(tools.Tools))
 	}
 
 	info, _ := callJSON(t, ctx, sess, "get_server_info", map[string]any{})
@@ -1291,6 +1296,375 @@ func TestSubprocessStdioFraming(t *testing.T) {
 	if !strings.Contains(stderr.String(), `"tool":"get_server_info"`) {
 		t.Fatalf("expected slog telemetry on stderr, got: %s", stderr.String())
 	}
+}
+
+func TestDiscoveryAndSonicSimilarityTools(t *testing.T) {
+	discoveryOpts := func() testfake.Options {
+		opts := sampleFakeOpts()
+		opts.TopSongsByArtistID = true
+		opts.SonicSimilarity = true
+		opts.SimilarSongs = map[string][]string{
+			"ar-1": {"t-4", "t-1", "t-3"},
+			"t-1":  {"t-5", "t-2"},
+			"al-1": {"t-4"},
+		}
+		opts.TopSongs = map[string][]string{
+			"ar-1":       {"t-3", "t-1"},
+			"Alpha Band": {"t-3", "t-2"},
+		}
+		opts.ArtistInfos = map[string]testfake.ArtistInfo{
+			"ar-1": {
+				Biography:        `<a href="https://last.fm">Read more</a> Alpha bio`,
+				MusicBrainzID:    "mbid-ar-1",
+				LastFMURL:        "https://last.fm/music/Alpha",
+				SmallImageURL:    "https://img.example/s.jpg",
+				MediumImageURL:   "https://img.example/m.jpg",
+				LargeImageURL:    "https://img.example/l.jpg",
+				SimilarArtistIDs: []string{"ar-2"},
+				NotPresentSimilar: []testfake.Artist{
+					{ID: "-1", Name: "Ghost Band"},
+				},
+			},
+			"ar-2": {
+				MusicBrainzID: "mbid-only",
+			},
+		}
+		opts.SonicSimilar = map[string][]testfake.SonicMatch{
+			"t-1": {
+				{TrackID: "t-3", Similarity: 0.95},
+				{TrackID: "t-4", Similarity: 0.0},
+				{TrackID: "t-5", Similarity: -1},
+			},
+		}
+		opts.SonicPaths = map[string][]testfake.SonicMatch{
+			"t-1->t-4": {
+				{TrackID: "t-1", Similarity: 1.0},
+				{TrackID: "t-2", Similarity: 0.7},
+				{TrackID: "t-4", Similarity: 0.3},
+			},
+			"t-1->t-1": {
+				{TrackID: "t-1", Similarity: 1.0},
+			},
+		}
+		return opts
+	}
+
+	t.Run("get_similar_tracks routing, projection, bounds, empty warning, and errors", func(t *testing.T) {
+		opts := discoveryOpts()
+		opts.OmitEmptyDiscoveryPayloads = true
+		fake := testfake.New(opts)
+		defer fake.Close()
+		sess, _ := startSession(t, fake.URL(), nil, &mcpserver.Options{DefaultMusicFolderID: "1", ReadOnly: true}, nil)
+		ctx := context.Background()
+
+		// artist_id -> getSimilarSongs2 (preserves order, ignores DefaultMusicFolderID="1" so t-4 from folder 2 appears).
+		byArtist, _ := callJSON(t, ctx, sess, "get_similar_tracks", map[string]any{"artist_id": "ar-1"})
+		if byArtist["route"] != "getSimilarSongs2" || int(byArtist["returned"].(float64)) != 3 {
+			t.Fatalf("artist route = %v", byArtist)
+		}
+		if got := collectIDs(byArtist["items"].([]any)); !slices.Equal(got, []string{"t-4", "t-1", "t-3"}) {
+			t.Fatalf("order = %v, want [t-4 t-1 t-3]", got)
+		}
+		if _, hasSuffix := byArtist["items"].([]any)[0].(map[string]any)["suffix"]; hasSuffix {
+			t.Fatalf("slim default must omit suffix")
+		}
+
+		// track_id -> getSimilarSongs with explicit count and custom fields.
+		byTrack, _ := callJSON(t, ctx, sess, "get_similar_tracks", map[string]any{
+			"track_id": "t-1",
+			"count":    1,
+			"fields":   []string{"title"},
+		})
+		if byTrack["route"] != "getSimilarSongs" || int(byTrack["returned"].(float64)) != 1 {
+			t.Fatalf("track route = %v", byTrack)
+		}
+		t0 := byTrack["items"].([]any)[0].(map[string]any)
+		if t0["id"] != "t-5" || t0["title"] != "Five" || len(t0) != 2 {
+			t.Fatalf("projected track = %v", t0)
+		}
+
+		// album_id -> getSimilarSongs.
+		byAlbum, _ := callJSON(t, ctx, sess, "get_similar_tracks", map[string]any{"album_id": "al-1"})
+		if byAlbum["route"] != "getSimilarSongs" || !slices.Equal(collectIDs(byAlbum["items"].([]any)), []string{"t-4"}) {
+			t.Fatalf("album route = %v", byAlbum)
+		}
+
+		// Empty omitted payload normalizes to items:[] with warning.
+		empty, _ := callJSON(t, ctx, sess, "get_similar_tracks", map[string]any{"artist_id": "ar-2"})
+		if empty["items"] == nil || len(empty["items"].([]any)) != 0 || int(empty["returned"].(float64)) != 0 {
+			t.Fatalf("expected empty items, got %v", empty)
+		}
+		if w, ok := empty["warnings"].([]any); !ok || len(w) == 0 {
+			t.Fatalf("expected empty warning, got %v", empty["warnings"])
+		}
+
+		// Error 70.
+		if msg := callExpectError(t, ctx, sess, "get_similar_tracks", map[string]any{"artist_id": "missing"}); !strings.Contains(msg, "not found (70)") {
+			t.Fatalf("expected Error 70, got %q", msg)
+		}
+
+		// Validation errors.
+		for _, bad := range []map[string]any{
+			{},
+			{"track_id": "t-1", "album_id": "al-1"},
+			{"track_id": "   "},
+			{"artist_id": "ar-1", "count": 0},
+			{"artist_id": "ar-1", "count": 501},
+		} {
+			callExpectError(t, ctx, sess, "get_similar_tracks", bad)
+		}
+	})
+
+	t.Run("get_artist_info raw bio, no image URLs, artist_fields, include_not_present, count=0, and warnings", func(t *testing.T) {
+		opts := discoveryOpts()
+		opts.OmitEmptyDiscoveryPayloads = true
+		fake := testfake.New(opts)
+		defer fake.Close()
+		sess, _ := startSession(t, fake.URL(), nil, &mcpserver.Options{DefaultMusicFolderID: "1", ReadOnly: true}, nil)
+		ctx := context.Background()
+
+		out, _ := callJSON(t, ctx, sess, "get_artist_info", map[string]any{
+			"artist_id":           "ar-1",
+			"include_not_present": true,
+			"artist_fields":       []string{"name", "roles"},
+		})
+		if out["artist_id"] != "ar-1" || out["route"] != "getArtistInfo2" || out["music_brainz_id"] != "mbid-ar-1" || out["last_fm_url"] != "https://last.fm/music/Alpha" {
+			t.Fatalf("unexpected get_artist_info: %v", out)
+		}
+		if out["biography"] != `<a href="https://last.fm">Read more</a> Alpha bio` {
+			t.Fatalf("biography must remain raw, got %q", out["biography"])
+		}
+		for _, k := range []string{"small_image_url", "medium_image_url", "large_image_url"} {
+			if _, exists := out[k]; exists {
+				t.Fatalf("unexpected image URL field %q in %v", k, out)
+			}
+		}
+		sim := out["similar_artists"].([]any)
+		if len(sim) != 2 {
+			t.Fatalf("similar_artists len = %d, want 2: %v", len(sim), sim)
+		}
+		lib := sim[0].(map[string]any)
+		ext := sim[1].(map[string]any)
+		if lib["id"] != "ar-2" || lib["in_library"] != true {
+			t.Fatalf("library similar artist = %v", lib)
+		}
+		if _, hasRoles := lib["roles"]; !hasRoles {
+			t.Fatalf("artist_fields should include roles: %v", lib)
+		}
+		if ext["id"] != "" || ext["name"] != "Ghost Band" || ext["in_library"] != false {
+			t.Fatalf("non-library similar artist = %v", ext)
+		}
+
+		// count=0 must be sent explicitly on the wire and return similar_artists:[].
+		fake.ResetRequests()
+		bioOnly, _ := callJSON(t, ctx, sess, "get_artist_info", map[string]any{"artist_id": "ar-1", "count": 0})
+		if bioOnly["similar_artists"] == nil || len(bioOnly["similar_artists"].([]any)) != 0 {
+			t.Fatalf("count=0 should return empty similar_artists, got %v", bioOnly)
+		}
+		lastReq := fake.Requests()[len(fake.Requests())-1]
+		if gotCount := lastReq.Form.Get("count"); gotCount != "0" {
+			t.Fatalf("wire count = %q, want \"0\" (form=%v)", gotCount, lastReq.Form)
+		}
+
+		// Empty bio + similar_artists emits warning even when music_brainz_id is non-empty.
+		mbidOnly, _ := callJSON(t, ctx, sess, "get_artist_info", map[string]any{"artist_id": "ar-2"})
+		if mbidOnly["music_brainz_id"] != "mbid-only" {
+			t.Fatalf("expected music_brainz_id preserved, got %v", mbidOnly)
+		}
+		if w, ok := mbidOnly["warnings"].([]any); !ok || len(w) == 0 {
+			t.Fatalf("expected warning when bio and similar_artists are empty, got %v", mbidOnly)
+		}
+
+		// Omitted HTTP 200 payload normalizes cleanly with warning.
+		delete(opts.ArtistInfos, "ar-2")
+		fakeOmit := testfake.New(opts)
+		defer fakeOmit.Close()
+		sessOmit, _ := startSession(t, fakeOmit.URL(), nil, nil, nil)
+		omitted, _ := callJSON(t, ctx, sessOmit, "get_artist_info", map[string]any{"artist_id": "ar-2"})
+		if omitted["biography"] != "" || len(omitted["similar_artists"].([]any)) != 0 {
+			t.Fatalf("expected empty normalized artist_info, got %v", omitted)
+		}
+		if w, ok := omitted["warnings"].([]any); !ok || len(w) == 0 {
+			t.Fatalf("expected warning on omitted artistInfo2, got %v", omitted)
+		}
+
+		// Error 70 and validation errors.
+		if msg := callExpectError(t, ctx, sess, "get_artist_info", map[string]any{"artist_id": "missing"}); !strings.Contains(msg, "not found (70)") {
+			t.Fatalf("expected Error 70, got %q", msg)
+		}
+		for _, bad := range []map[string]any{
+			{"artist_id": "   "},
+			{"artist_id": "ar-1", "count": -1},
+			{"artist_id": "ar-1", "count": 501},
+		} {
+			callExpectError(t, ctx, sess, "get_artist_info", bad)
+		}
+	})
+
+	t.Run("get_top_tracks capability routing and fallback", func(t *testing.T) {
+		// With topSongsByArtistId=true -> single getTopSongs call with id param.
+		opts := discoveryOpts()
+		opts.OmitEmptyDiscoveryPayloads = true
+		fake := testfake.New(opts)
+		defer fake.Close()
+		sess, _ := startSession(t, fake.URL(), nil, &mcpserver.Options{ReadOnly: true}, nil)
+		ctx := context.Background()
+
+		// Direct artist name (trimmed).
+		byName, _ := callJSON(t, ctx, sess, "get_top_tracks", map[string]any{"artist": "  Alpha Band  "})
+		if byName["route"] != "getTopSongs" || !slices.Equal(collectIDs(byName["items"].([]any)), []string{"t-3", "t-2"}) {
+			t.Fatalf("by artist name = %v", byName)
+		}
+
+		// artist_id with capability -> single getTopSongs with id.
+		fake.ResetRequests()
+		byID, _ := callJSON(t, ctx, sess, "get_top_tracks", map[string]any{"artist_id": "ar-1"})
+		if byID["route"] != "getTopSongs" || !slices.Equal(collectIDs(byID["items"].([]any)), []string{"t-3", "t-1"}) {
+			t.Fatalf("by artist_id (cap=true) = %v", byID)
+		}
+		reqs := fake.Requests()
+		if len(reqs) != 1 || reqs[0].Form.Get("id") != "ar-1" {
+			t.Fatalf("expected 1 getTopSongs(id=ar-1) call, got %+v", reqs)
+		}
+
+		// Empty omitted payload emits warning mentioning list_tracks.
+		empty, _ := callJSON(t, ctx, sess, "get_top_tracks", map[string]any{"artist_id": "ar-2"})
+		if w, ok := empty["warnings"].([]any); !ok || len(w) == 0 || !strings.Contains(w[0].(string), "list_tracks") {
+			t.Fatalf("expected warning mentioning list_tracks, got %v", empty)
+		}
+
+		// Validation errors.
+		for _, bad := range []map[string]any{
+			{},
+			{"artist_id": "ar-1", "artist": "Alpha Band"},
+			{"artist_id": "  "},
+			{"artist": "  "},
+			{"artist": "Alpha Band", "count": 0},
+			{"artist": "Alpha Band", "count": 501},
+		} {
+			callExpectError(t, ctx, sess, "get_top_tracks", bad)
+		}
+
+		// Error 70.
+		if msg := callExpectError(t, ctx, sess, "get_top_tracks", map[string]any{"artist_id": "missing"}); !strings.Contains(msg, "not found (70)") {
+			t.Fatalf("expected Error 70, got %q", msg)
+		}
+
+		// Without topSongsByArtistId -> getArtist+getTopSongs (2 calls, artist param).
+		fbOpts := discoveryOpts()
+		fbOpts.TopSongsByArtistID = false
+		fakeFB := testfake.New(fbOpts)
+		defer fakeFB.Close()
+		sessFB, _ := startSession(t, fakeFB.URL(), nil, &mcpserver.Options{ReadOnly: true}, nil)
+
+		// Prime capability cache via get_server_info so request count reflects only fallback calls.
+		callJSON(t, ctx, sessFB, "get_server_info", map[string]any{})
+		fakeFB.ResetRequests()
+
+		fbOut, _ := callJSON(t, ctx, sessFB, "get_top_tracks", map[string]any{"artist_id": "ar-1"})
+		if fbOut["route"] != "getArtist+getTopSongs" || !slices.Equal(collectIDs(fbOut["items"].([]any)), []string{"t-3", "t-2"}) {
+			t.Fatalf("fallback output = %v", fbOut)
+		}
+		fbReqs := fakeFB.Requests()
+		if len(fbReqs) != 2 || !strings.HasSuffix(fbReqs[0].Path, "/getArtist") || !strings.HasSuffix(fbReqs[1].Path, "/getTopSongs") || fbReqs[1].Form.Get("artist") != "Alpha Band" {
+			t.Fatalf("unexpected fallback requests: %+v", fbReqs)
+		}
+	})
+
+	t.Run("sonic similarity gating, scoring, passthrough, defaults, and empty warnings", func(t *testing.T) {
+		ctx := context.Background()
+
+		// Unadvertised sonicSimilarity fails fast with zero endpoint calls.
+		noSonic := testfake.New(sampleFakeOpts())
+		defer noSonic.Close()
+		sessNoSonic, _ := startSession(t, noSonic.URL(), nil, &mcpserver.Options{ReadOnly: true}, nil)
+		for _, tc := range []struct {
+			tool string
+			args map[string]any
+		}{
+			{"get_sonic_similar_tracks", map[string]any{"track_id": "t-1"}},
+			{"get_sonic_path", map[string]any{"start_track_id": "t-1", "end_track_id": "t-4"}},
+		} {
+			msg := callExpectError(t, ctx, sessNoSonic, tc.tool, tc.args)
+			if !strings.Contains(msg, "sonicSimilarity") || !strings.Contains(msg, "get_similar_tracks") {
+				t.Fatalf("%s err = %q, want sonicSimilarity unsupported message", tc.tool, msg)
+			}
+		}
+		for _, req := range noSonic.Requests() {
+			if strings.Contains(req.Path, "Sonic") {
+				t.Fatalf("unexpected sonic endpoint call when unadvertised: %s", req.Path)
+			}
+		}
+
+		// Advertised sonicSimilarity=true.
+		opts := discoveryOpts()
+		opts.OmitEmptyDiscoveryPayloads = true
+		fake := testfake.New(opts)
+		defer fake.Close()
+		sess, _ := startSession(t, fake.URL(), nil, &mcpserver.Options{ReadOnly: true}, nil)
+
+		// get_sonic_similar_tracks default count=10, flat Track + similarity (0.0 preserved, -1 -> null).
+		fake.ResetRequests()
+		sim, _ := callJSON(t, ctx, sess, "get_sonic_similar_tracks", map[string]any{"track_id": "t-1", "fields": []string{"title"}})
+		if sim["route"] != "getSonicSimilarTracks" || int(sim["returned"].(float64)) != 3 {
+			t.Fatalf("sonic similar = %v", sim)
+		}
+		lastSimReq := fake.Requests()[len(fake.Requests())-1]
+		if lastSimReq.Form.Get("count") != "10" {
+			t.Fatalf("default count for get_sonic_similar_tracks = %q, want 10", lastSimReq.Form.Get("count"))
+		}
+		sItems := sim["items"].([]any)
+		if sItems[0].(map[string]any)["similarity"] != 0.95 {
+			t.Fatalf("item 0 similarity = %#v, want 0.95", sItems[0].(map[string]any)["similarity"])
+		}
+		if sItems[1].(map[string]any)["similarity"] != float64(0) {
+			t.Fatalf("item 1 similarity = %#v, want numeric 0", sItems[1].(map[string]any)["similarity"])
+		}
+		if val, exists := sItems[2].(map[string]any)["similarity"]; !exists || val != nil {
+			t.Fatalf("item 2 similarity = (%#v, exists=%v), want explicit null", val, exists)
+		}
+
+		// get_sonic_path default count=25, order preserved, same-track passthrough.
+		fake.ResetRequests()
+		pathOut, _ := callJSON(t, ctx, sess, "get_sonic_path", map[string]any{"start_track_id": "t-1", "end_track_id": "t-4"})
+		if pathOut["route"] != "findSonicPath" || !slices.Equal(collectIDs(pathOut["items"].([]any)), []string{"t-1", "t-2", "t-4"}) {
+			t.Fatalf("sonic path = %v", pathOut)
+		}
+		lastPathReq := fake.Requests()[len(fake.Requests())-1]
+		if lastPathReq.Form.Get("count") != "25" {
+			t.Fatalf("default count for get_sonic_path = %q, want 25", lastPathReq.Form.Get("count"))
+		}
+		samePath, _ := callJSON(t, ctx, sess, "get_sonic_path", map[string]any{"start_track_id": "t-1", "end_track_id": "t-1"})
+		if !slices.Equal(collectIDs(samePath["items"].([]any)), []string{"t-1"}) {
+			t.Fatalf("same-track sonic path = %v", samePath)
+		}
+
+		// Empty omitted payloads emit warnings.
+		emptySim, _ := callJSON(t, ctx, sess, "get_sonic_similar_tracks", map[string]any{"track_id": "t-2"})
+		if w, ok := emptySim["warnings"].([]any); !ok || len(w) == 0 {
+			t.Fatalf("expected empty sonic similar warning, got %v", emptySim)
+		}
+		emptyPath, _ := callJSON(t, ctx, sess, "get_sonic_path", map[string]any{"start_track_id": "t-2", "end_track_id": "t-5"})
+		if w, ok := emptyPath["warnings"].([]any); !ok || len(w) == 0 {
+			t.Fatalf("expected empty sonic path warning, got %v", emptyPath)
+		}
+
+		// Validation errors.
+		for _, bad := range []struct {
+			tool string
+			args map[string]any
+		}{
+			{"get_sonic_similar_tracks", map[string]any{"track_id": "  "}},
+			{"get_sonic_similar_tracks", map[string]any{"track_id": "t-1", "count": 0}},
+			{"get_sonic_similar_tracks", map[string]any{"track_id": "t-1", "count": 501}},
+			{"get_sonic_path", map[string]any{"start_track_id": "  ", "end_track_id": "t-4"}},
+			{"get_sonic_path", map[string]any{"start_track_id": "t-1", "end_track_id": "  "}},
+			{"get_sonic_path", map[string]any{"start_track_id": "t-1", "end_track_id": "t-4", "count": 0}},
+			{"get_sonic_path", map[string]any{"start_track_id": "t-1", "end_track_id": "t-4", "count": 501}},
+		} {
+			callExpectError(t, ctx, sess, bad.tool, bad.args)
+		}
+	})
 }
 
 func collectIDs(items []any) []string {

@@ -23,6 +23,11 @@ type SubsonicResponse struct {
 	AlbumList2       *AlbumList2    `json:"albumList2"`
 	RandomSongs      *SongsList     `json:"randomSongs"`
 	SongsByGenre     *SongsList     `json:"songsByGenre"`
+	SimilarSongs     *SongsList     `json:"similarSongs"`
+	SimilarSongs2    *SongsList     `json:"similarSongs2"`
+	ArtistInfo2      *ArtistInfo2   `json:"artistInfo2"`
+	TopSongs         *SongsList     `json:"topSongs"`
+	SonicMatch       []SonicMatch   `json:"sonicMatch"`
 	Starred2         *Starred2      `json:"starred2"`
 	SearchResult3    *SearchResult3 `json:"searchResult3"`
 	Playlists        *Playlists     `json:"playlists"`
@@ -49,6 +54,8 @@ type Capabilities struct {
 	FormPost             bool
 	IndexBasedQueue      bool
 	APIKeyAuthentication bool
+	TopSongsByArtistID   bool
+	SonicSimilarity      bool
 }
 
 // ServerInfo summarizes ping and extension probe responses for get_server_info.
@@ -210,4 +217,18 @@ type PlayQueue struct {
 type ScanStatus struct {
 	Scanning bool   `json:"scanning"`
 	Count    *int64 `json:"count"`
+}
+
+// ArtistInfo2 represents the artistInfo2 response payload.
+type ArtistInfo2 struct {
+	Biography     string      `json:"biography"`
+	MusicBrainzID string      `json:"musicBrainzId"`
+	LastFMURL     string      `json:"lastFmUrl"`
+	SimilarArtist []ArtistID3 `json:"similarArtist"`
+}
+
+// SonicMatch represents an entry in the top-level sonicMatch array from getSonicSimilarTracks or findSonicPath.
+type SonicMatch struct {
+	Entry      Child   `json:"entry"`
+	Similarity float64 `json:"similarity"`
 }

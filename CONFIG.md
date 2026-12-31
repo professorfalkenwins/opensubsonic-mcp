@@ -54,7 +54,7 @@ See the [README Quick Start](README.md#quick-start) for full `env` configuration
 
 ### Query Library and Manage Play Queue
 
-A practical fine-grained profile is to **auto-allow all 13 read tools (`get_*`, `list_*`) plus `set_play_queue`** so the assistant can explore your library and queue up tracks to listen to, while **prompting for approval (`ask`) on the remaining 12 write tools** (playlists, stars, ratings, `delete_play_queue`, `set_scrobble`, and `start_scan`).
+A practical fine-grained profile is to **auto-allow all 18 read tools (`get_*`, `list_*`) plus `set_play_queue`** so the assistant can explore your library and queue up tracks to listen to, while **prompting for approval (`ask`) on the remaining 12 write tools** (playlists, stars, ratings, `delete_play_queue`, `set_scrobble`, and `start_scan`).
 
 All examples below assume the server is configured under the name `opensubsonic`.
 
@@ -76,7 +76,7 @@ Add the following to `~/.claude/settings.json` (user-wide) or `.claude/settings.
 
 #### [OpenAI Codex](https://developers.openai.com/codex/mcp)
 
-Configure the server in `~/.codex/config.toml` (shared across Codex CLI, the IDE extension, and the ChatGPT desktop app) or `.codex/config.toml` (trusted projects). Setting `default_tools_approval_mode = "writes"` uses MCP `readOnlyHint` to auto-approve all 13 read tools while prompting on write tools, and the per-tool override auto-approves `set_play_queue`.
+Configure the server in `~/.codex/config.toml` (shared across Codex CLI, the IDE extension, and the ChatGPT desktop app) or `.codex/config.toml` (trusted projects). Setting `default_tools_approval_mode = "writes"` uses MCP `readOnlyHint` to auto-approve all 18 read tools while prompting on write tools, and the per-tool override auto-approves `set_play_queue`.
 
 ```toml
 [mcp_servers.opensubsonic]
@@ -89,7 +89,7 @@ approval_mode = "approve"
 
 #### [Google Antigravity](https://antigravity.google/docs/permissions)
 
-Add these rules to `~/.gemini/antigravity-cli/settings.json` (Antigravity CLI), or under **Settings > Permissions > Allow** in the Antigravity App. Unconfigured MCP tools default to **Ask** under both **Request Review** and **Auto** presets. Because Antigravity `mcp(...)` rules match exact `mcp(server/tool)` names or `mcp(server/*)` (not `get_*` prefixes), list the 13 read tools and `set_play_queue` explicitly:
+Add these rules to `~/.gemini/antigravity-cli/settings.json` (Antigravity CLI), or under **Settings > Permissions > Allow** in the Antigravity App. Unconfigured MCP tools default to **Ask** under both **Request Review** and **Auto** presets. Because Antigravity `mcp(...)` rules match exact `mcp(server/tool)` names or `mcp(server/*)` (not `get_*` prefixes), list the 18 read tools and `set_play_queue` explicitly:
 
 ```json
 {
@@ -108,6 +108,11 @@ Add these rules to `~/.gemini/antigravity-cli/settings.json` (Antigravity CLI), 
       "mcp(opensubsonic/list_playlists)",
       "mcp(opensubsonic/get_play_queue)",
       "mcp(opensubsonic/get_scan_status)",
+      "mcp(opensubsonic/get_similar_tracks)",
+      "mcp(opensubsonic/get_artist_info)",
+      "mcp(opensubsonic/get_top_tracks)",
+      "mcp(opensubsonic/get_sonic_similar_tracks)",
+      "mcp(opensubsonic/get_sonic_path)",
       "mcp(opensubsonic/set_play_queue)"
     ]
   }
