@@ -511,61 +511,41 @@ func (s *Server) fetchLivePlayQueue(ctx context.Context, caps subsonic.Capabilit
 	}, nil
 }
 
-type savedPlayQueueMeta struct {
-	effIdx       *int
-	effTrackID   *string
-	fallbackNote string
-}
-
-func (s *Server) savePlayQueueState(ctx context.Context, caps subsonic.Capabilities, ids []string, currentIdx *int, pos *int64) (savedPlayQueueMeta, error) {
+func (s *Server) savePlayQueueState(ctx context.Context, caps subsonic.Capabilities, ids []string, currentIdx *int, pos *int64) (map[string]any, error) {
+	res := map[string]any{"queued_count": len(ids)}
 	if len(ids) == 0 {
 		if caps.IndexBasedQueue {
-			return savedPlayQueueMeta{}, s.client.SavePlayQueueByIndex(ctx, subsonic.SavePlayQueueParams{})
+			return res, s.client.SavePlayQueueByIndex(ctx, subsonic.SavePlayQueueParams{})
 		}
-		return savedPlayQueueMeta{}, s.client.SavePlayQueue(ctx, subsonic.SavePlayQueueParams{})
+		return res, s.client.SavePlayQueue(ctx, subsonic.SavePlayQueueParams{})
 	}
-	var meta savedPlayQueueMeta
 	if caps.IndexBasedQueue {
 		if currentIdx != nil {
-			idx := *currentIdx
-			id := ids[idx]
-			meta.effIdx = &idx
-			meta.effTrackID = &id
+			res["effective_current_index"] = *currentIdx
+			res["effective_current_track_id"] = ids[*currentIdx]
 		}
-		err := s.client.SavePlayQueueByIndex(ctx, subsonic.SavePlayQueueParams{
+		return res, s.client.SavePlayQueueByIndex(ctx, subsonic.SavePlayQueueParams{
 			IDs:          ids,
 			CurrentIndex: currentIdx,
 			Position:     pos,
 		})
-		return meta, err
 	}
 	var targetID *string
 	if currentIdx != nil {
 		id := ids[*currentIdx]
 		first := slices.Index(ids, id)
-		meta.effIdx = &first
-		meta.effTrackID = &id
 		targetID = &id
+		res["effective_current_index"] = first
+		res["effective_current_track_id"] = id
 		if first != *currentIdx {
-			meta.fallbackNote = fmt.Sprintf("server lacks indexBasedQueue; duplicate track_id %q collapsed from index %d to first occurrence at index %d", id, *currentIdx, first)
+			res["fallback_note"] = fmt.Sprintf("server lacks indexBasedQueue; duplicate track_id %q collapsed from index %d to first occurrence at index %d", id, *currentIdx, first)
 		}
 	}
-	err := s.client.SavePlayQueue(ctx, subsonic.SavePlayQueueParams{
+	return res, s.client.SavePlayQueue(ctx, subsonic.SavePlayQueueParams{
 		IDs:      ids,
 		Current:  targetID,
 		Position: pos,
 	})
-	return meta, err
-}
-
-func applyPlayQueueMeta(res map[string]any, meta savedPlayQueueMeta) {
-	if meta.effIdx != nil {
-		res["effective_current_index"] = *meta.effIdx
-		res["effective_current_track_id"] = *meta.effTrackID
-	}
-	if meta.fallbackNote != "" {
-		res["fallback_note"] = meta.fallbackNote
-	}
 }
 
 func (s *Server) handleAddToPlayQueue(ctx context.Context, _ *mcp.CallToolRequest, in addToPlayQueueInput) (*mcp.CallToolResult, any, error) {
@@ -590,6 +570,7 @@ func (s *Server) handleAddToPlayQueue(ctx context.Context, _ *mcp.CallToolReques
 			return errResult(err.Error())
 		}
 	} else {
+		const maxPlayQueueAlbums = 50
 		if err := validateBatchIDs("album_ids", in.AlbumIDs, maxPlayQueueAlbums); err != nil {
 			return errResult(err.Error())
 		}
@@ -672,46 +653,28 @@ func (s *Server) handleAddToPlayQueue(ctx context.Context, _ *mcp.CallToolReques
 	}
 	m.itemsScanned += len(live.entries)
 
-	var (
-		newIDs        []string
-		insertedAt    int
-		newCurrentIdx *int
-		newPos        *int64
-	)
-	if len(live.entries) == 0 {
-		newIDs = toAdd
-		insertedAt = 0
+	insertedAt := 0
+	newCurrentIdx := live.currentIdx
+	switch {
+	case len(live.entries) == 0:
 		zero := 0
 		newCurrentIdx = &zero
-	} else if pos == "append" {
+	case pos == "append":
 		insertedAt = len(live.entries)
-		newIDs = append(slices.Clone(live.entries), toAdd...)
-		newCurrentIdx = live.currentIdx
-		newPos = live.position
-	} else if live.currentIdx != nil {
+	case live.currentIdx != nil:
 		insertedAt = *live.currentIdx + 1
-		newIDs = slices.Insert(slices.Clone(live.entries), insertedAt, toAdd...)
-		newCurrentIdx = live.currentIdx
-		newPos = live.position
-	} else {
-		insertedAt = 0
-		newIDs = slices.Insert(slices.Clone(live.entries), 0, toAdd...)
 	}
+	newIDs := slices.Insert(live.entries, insertedAt, toAdd...)
 
 	m.upstreamCalls++
 	m.itemsMatched = len(toAdd)
-	meta, err := s.savePlayQueueState(ctx, caps, newIDs, newCurrentIdx, newPos)
+	res, err := s.savePlayQueueState(ctx, caps, newIDs, newCurrentIdx, live.position)
 	if err != nil {
 		callErr = err
 		return errResult(callErr.Error())
 	}
-
-	res := map[string]any{
-		"added_count":       len(toAdd),
-		"queued_count":      len(newIDs),
-		"inserted_at_index": insertedAt,
-	}
-	applyPlayQueueMeta(res, meta)
+	res["added_count"] = len(toAdd)
+	res["inserted_at_index"] = insertedAt
 	return jsonResult(res)
 }
 
@@ -815,17 +778,12 @@ func (s *Server) handleRemovePlayQueueTracks(ctx context.Context, _ *mcp.CallToo
 
 	m.upstreamCalls = 2
 	m.itemsMatched = removedCount
-	meta, err := s.savePlayQueueState(ctx, caps, remaining, newCurrentIdx, newPos)
+	res, err := s.savePlayQueueState(ctx, caps, remaining, newCurrentIdx, newPos)
 	if err != nil {
 		callErr = err
 		return errResult(callErr.Error())
 	}
-
-	res := map[string]any{
-		"removed_count": removedCount,
-		"queued_count":  len(remaining),
-	}
-	applyPlayQueueMeta(res, meta)
+	res["removed_count"] = removedCount
 	return jsonResult(res)
 }
 
@@ -877,13 +835,11 @@ func (s *Server) handleSetPlayQueue(ctx context.Context, _ *mcp.CallToolRequest,
 	}
 
 	_, route := playQueueEndpoints(caps.IndexBasedQueue)
-	meta, err := s.savePlayQueueState(ctx, caps, in.TrackIDs, targetIdx, in.PositionMS)
+	res, err := s.savePlayQueueState(ctx, caps, in.TrackIDs, targetIdx, in.PositionMS)
 	s.logCall("set_play_queue", start, callMetrics{route: route, upstreamCalls: 1}, err)
 	if err != nil {
 		return errResult(err.Error())
 	}
-	res := map[string]any{"queued_count": len(in.TrackIDs)}
-	applyPlayQueueMeta(res, meta)
 	return jsonResult(res)
 }
 

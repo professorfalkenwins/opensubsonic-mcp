@@ -18,9 +18,8 @@ import (
 )
 
 const (
-	maxBatchSize       = 500
-	maxPlayQueueAlbums = 50
-	defaultServerInfo  = "dev"
+	maxBatchSize      = 500
+	defaultServerInfo = "dev"
 )
 
 // Client defines the *subsonic.Client surface required by the MCP server.
