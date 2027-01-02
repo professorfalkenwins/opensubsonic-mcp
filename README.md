@@ -125,3 +125,4 @@ Reload your MCP servers or start a new session if your client requires it, then 
 Licensed under the [Apache License, Version 2.0](LICENSE).
 
 [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/tomgray/opensubsonic-mcp)
+[![M8ven Score](https://m8ven.ai/badge/mcp/tomgray-opensubsonic-mcp-fpktvc?v=8eddd368fb755b495aa830a802d5f757)](https://m8ven.ai/mcp/tomgray-opensubsonic-mcp-fpktvc?s=readme)
